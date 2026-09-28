@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openhop-sensor-plugin"
-version = "0.1.1"
-description = "openHop plugin: a dedicated MeshCore sensor node serving CayenneLPP telemetry. transport.mode=companion_raw rides the Repeater's Companion bridge (verified on-air); default 'none' is a local demo."
+version = "0.2.0"
+description = "openHop plugin: a dedicated MeshCore sensor node serving CayenneLPP telemetry from random or Home Assistant values. transport.mode=companion_raw rides the Repeater's Companion bridge (verified on-air); default 'none' is a local demo."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

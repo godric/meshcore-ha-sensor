@@ -5,9 +5,10 @@ An [openHop Repeater](https://github.com/openhop-dev/openhop_repeater) plugin wh
 own name/identity, advertised as node type *Sensor*) that answers MeshCore
 telemetry queries.
 
-- **Phase 1 (current):** the node exposes configurable items, each producing
+- **Phase 1 (done):** the node exposes configurable items, each producing
   **random values**, encoded as MeshCore telemetry (CayenneLPP).
-- **Phase 2 (planned):** map those items to **Home Assistant** entities.
+- **Phase 2 (implemented, not yet run against a live HA):** items can be sourced
+  from **Home Assistant** entities (REST API, see below).
 
 > **Status: phase 1 works on-air.** Two layers are implemented and tested: (1) the
 > telemetry core (CayenneLPP encoding byte-verified against `openhop_core`, the
@@ -42,8 +43,10 @@ Config lives in `$OPENHOP_PLUGIN_DATA/config.json` (seeded from
   "poll_interval_seconds": 10.0,
   "advert_interval_seconds": 3600.0,
   "transport": {"mode": "companion_raw", "companion_host": "127.0.0.1", "companion_port": 5001},
+  "home_assistant": {"url": "http://homeassistant.local:8123", "token": "<long-lived access token>"},
   "items": [
-    {"name": "temperature", "lpp_type": "temperature", "min": 18.0, "max": 26.0},
+    {"name": "outside", "lpp_type": "temperature", "source": "home_assistant", "entity_id": "sensor.outside_temperature"},
+    {"name": "lounge", "lpp_type": "temperature", "source": "home_assistant", "entity_id": "climate.lounge", "attribute": "current_temperature", "unit": "°C"},
     {"name": "humidity", "lpp_type": "relative_humidity", "min": 35.0, "max": 65.0}
   ]
 }
@@ -61,6 +64,34 @@ controls how often the node floods its SENSOR advert (default hourly).
 `barometric_pressure`, `voltage`, `current`, `power`. Items are assigned
 telemetry channels `2..N` in order; channel `1` is the node's own battery
 voltage.
+
+### Item sources
+
+- **`"source": "random"`** (default) — uniform value in `[min, max]`.
+- **`"source": "home_assistant"`** — the numeric state of `entity_id`, or of
+  `attributes[attribute]` when `attribute` is set. Requires `home_assistant.url`
+  and `home_assistant.token` (HA profile → Security → *Long-lived access tokens*;
+  `HOME_ASSISTANT_URL` / `HOME_ASSISTANT_TOKEN` env vars override them). The token
+  is stored in plain text in `config.json`, and the Repeater's settings API can
+  read it, so use a dedicated HA user whenever you can.
+
+A background poller fetches every mapped entity each
+`home_assistant.poll_interval_seconds` (default 30) and caches it. Mesh queries
+are answered from that cache and never wait on HA. Values are converted to the
+CayenneLPP unit (°C, %, hPa, V, A, W) using the entity's `unit_of_measurement`,
+or the item's `unit` if set (needed for attributes, which carry no unit).
+Common HA units are supported (°F, K, Pa/kPa/inHg/mmHg/psi, mV, mA, kW, …).
+
+An item is **left out of the telemetry response** (the other items keep their
+channels) when any of these hold:
+- it has not been fetched yet;
+- HA reports a non-numeric state such as `unavailable`;
+- its unit is unknown;
+- the value is outside the LPP type's range;
+- the last good value is older than `home_assistant.max_age_seconds` (default 600).
+
+If HA is unreachable, the node keeps serving the last good value until it hits
+that age limit.
 
 ## Develop & test
 

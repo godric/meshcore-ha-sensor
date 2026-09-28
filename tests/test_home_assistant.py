@@ -1,0 +1,207 @@
+"""Home Assistant value source: REST fetch, unit conversion, cache/staleness, node use.
+
+Uses a real local HTTP server standing in for HA's ``/api/states/<entity_id>``.
+"""
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from openhop_sensor_node import cayenne_lpp as lpp
+from openhop_sensor_node.config import Settings
+from openhop_sensor_node.home_assistant import HomeAssistantConfig, HomeAssistantPoller
+from openhop_sensor_node.node import SensorNode
+from openhop_sensor_node.transport import LoopbackTransport
+
+TOKEN = "test-token"
+
+
+class FakeHA:
+    """Serves ``states[entity_id]``; ``status`` forces an HTTP error code."""
+
+    def __init__(self) -> None:
+        self.states: dict[str, dict] = {}
+        self.status: int | None = None
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                entity_id = self.path.removeprefix("/api/states/")
+                if fake.status or self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                    self.send_response(fake.status or 401)
+                    self.end_headers()
+                    return
+                if entity_id not in fake.states:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(fake.states[entity_id]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+
+    def set(self, entity_id: str, state, unit: str | None = None, **attributes) -> None:
+        if unit is not None:
+            attributes["unit_of_measurement"] = unit
+        self.states[entity_id] = {"entity_id": entity_id, "state": state, "attributes": attributes}
+
+
+@pytest.fixture
+def ha():
+    fake = FakeHA()
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _poller(ha, clock=None, token=TOKEN, max_age=60.0):
+    cfg = HomeAssistantConfig(
+        url=ha.url,
+        token=token,
+        poll_interval_seconds=0.01,
+        max_age_seconds=max_age,
+        timeout_seconds=2.0,
+    )
+    return HomeAssistantPoller(cfg, clock=clock or Clock())
+
+
+def test_state_is_fetched_with_token_and_converted_to_lpp_unit(ha):
+    ha.set("sensor.outside", "68", unit="°F")
+    ha.set("sensor.pressure", "29.92", unit="inHg")
+    poller = _poller(ha)
+    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    pres = poller.bind(
+        name="p", lpp_type="barometric_pressure", channel=3, entity_id="sensor.pressure"
+    )
+    assert temp() is None  # nothing fetched yet
+    poller.poll_once()
+    assert temp() == pytest.approx(20.0)
+    assert pres() == pytest.approx(1013.2, abs=0.1)
+
+
+def test_wrong_token_serves_nothing(ha):
+    ha.set("sensor.outside", "20", unit="°C")
+    poller = _poller(ha, token="wrong")
+    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    poller.poll_once()
+    assert temp() is None
+
+
+def test_fetch_failure_keeps_last_value_until_max_age(ha):
+    clock = Clock()
+    ha.set("sensor.outside", "21.5", unit="°C")
+    poller = _poller(ha, clock=clock, max_age=60.0)
+    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    poller.poll_once()
+
+    ha.status = 500  # HA down / erroring
+    clock.now += 30
+    poller.poll_once()
+    assert temp() == pytest.approx(21.5)  # still fresh enough
+
+    clock.now += 31  # 61 s since the last good fetch
+    assert temp() is None
+
+
+def test_unavailable_state_drops_value_immediately(ha):
+    ha.set("sensor.outside", "21.5", unit="°C")
+    poller = _poller(ha)
+    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    poller.poll_once()
+    ha.set("sensor.outside", "unavailable", unit="°C")
+    poller.poll_once()
+    assert temp() is None
+
+
+@pytest.mark.parametrize(
+    ("lpp_type", "state", "unit"),
+    [
+        ("temperature", "20", "lx"),  # unit not convertible to °C
+        ("relative_humidity", "200", "%"),  # beyond LPP humidity range (127.5 %)
+        ("voltage", "-1", "V"),  # voltage is unsigned in LPP
+    ],
+)
+def test_unservable_values_are_unavailable(ha, lpp_type, state, unit):
+    ha.set("sensor.x", state, unit=unit)
+    poller = _poller(ha)
+    read = poller.bind(name="x", lpp_type=lpp_type, channel=2, entity_id="sensor.x")
+    poller.poll_once()
+    assert read() is None
+
+
+def test_attribute_with_configured_unit(ha):
+    ha.set("climate.lounge", "heat", current_temperature=70.7)
+    poller = _poller(ha)
+    read = poller.bind(
+        name="lounge",
+        lpp_type="temperature",
+        channel=2,
+        entity_id="climate.lounge",
+        attribute="current_temperature",
+        unit="°F",
+    )
+    poller.poll_once()
+    assert read() == pytest.approx(21.5)
+
+
+async def test_node_serves_ha_values_and_omits_missing_items(ha):
+    ha.set("sensor.outside", "19.3", unit="°C")
+    settings = Settings.load(
+        {
+            "home_assistant": {"url": ha.url, "token": TOKEN, "poll_interval_seconds": 0.01},
+            "items": [
+                {
+                    "name": "outside",
+                    "lpp_type": "temperature",
+                    "source": "home_assistant",
+                    "entity_id": "sensor.outside",
+                },
+                {
+                    "name": "missing",
+                    "lpp_type": "relative_humidity",
+                    "source": "home_assistant",
+                    "entity_id": "sensor.nope",
+                },
+                {"name": "rand", "lpp_type": "voltage", "min": 3.0, "max": 3.0},
+            ],
+        }
+    )
+    node = SensorNode(settings, LoopbackTransport())
+    await node.start()
+    try:
+        for _ in range(200):  # background poller fills the cache
+            decoded = lpp.decode(node.telemetry_lpp(0x07))
+            if any(d["channel"] == 2 for d in decoded):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await node.stop()
+
+    # ch1 self battery, ch2 HA value; ch3 (404 entity) omitted; ch4 keeps its channel.
+    assert [(d["channel"], d["type"]) for d in decoded] == [
+        (1, "voltage"),
+        (2, "temperature"),
+        (4, "voltage"),
+    ]
+    assert decoded[1]["value"] == pytest.approx(19.3, abs=0.1)

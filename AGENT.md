@@ -10,10 +10,11 @@ Build a **publishable openHop Repeater plugin** that puts a **dedicated,
 distinct MeshCore *sensor* node** on the mesh (its own name/identity, advertised
 as node type *Sensor*), which answers MeshCore telemetry queries.
 
-- **Phase 1 (current):** the sensor node exposes a few items, each producing
-  **random values**, encoded as MeshCore telemetry (CayenneLPP) and returned in
-  response to `GET_TELEMETRY_DATA`.
-- **Phase 2 (later):** map those items to **Home Assistant entities**.
+- **Phase 1 (done, verified on-air):** the sensor node exposes a few items, each
+  producing **random values**, encoded as MeshCore telemetry (CayenneLPP) and
+  returned in response to `GET_TELEMETRY_DATA`.
+- **Phase 2 (current):** map those items to **Home Assistant entities** — design
+  in §4.1; implemented, pending a run against a live HA instance.
 
 **Explicit product constraint (from the user):** the sensor MUST appear as a
 **separate, dedicated node** — NOT piggybacked on the Repeater's own identity or
@@ -164,6 +165,26 @@ Observed on-air, low priority: ~a few seconds from REQ to injected RESPONSE
 (command-lock/airtime), and clients that retry the *same* timestamp are correctly
 dropped as replays (a lost first reply then yields nothing until a new request).
 
+### 4.1 Phase 2: Home Assistant value source (`home_assistant.py`)
+- **Pull via HA REST** (`GET /api/states/<entity_id>`, bearer long-lived token),
+  stdlib `urllib` in a worker thread — no new runtime dependency, no broker.
+  MQTT was the alternative; rejected for now (needs a broker, and telemetry is
+  request-driven anyway).
+- **Cache, never fetch on the RF path.** `ProtocolRequestHandler` calls
+  `SensorNode.telemetry_lpp` **synchronously** (`mesh_transport._on_get_telemetry`),
+  so a background `HomeAssistantPoller` (started/stopped by `SensorNode`) refreshes
+  a per-item cache every `home_assistant.poll_interval_seconds`; providers read it.
+- **Unavailable ⇒ omit the item** (other items keep their channels, like firmware
+  omitting an absent sensor): not yet fetched, non-numeric state, unknown unit,
+  out of LPP range, or older than `max_age_seconds`. Transport errors keep the last
+  good value until it ages out; an explicit `unavailable` drops it immediately.
+- Units are converted to the LPP unit (`UNIT_CONVERSIONS`); item `unit` overrides
+  the entity's `unit_of_measurement` (required for attributes). Log on state
+  change only, so a down HA doesn't flood the plugin log.
+- Token lives in `config.json` (plugin settings API/UI is the only config channel
+  the plugin manager offers; it passes no custom env). Admin Repeater tokens can
+  read it — document: use a dedicated HA user.
+
 ## 5. Repo layout
 
 ```
@@ -173,13 +194,15 @@ pyproject.toml           # wheel build (setuptools); data-files ship manifest+de
 openhop_sensor_node/
   config.py              # Settings: load from $OPENHOP_PLUGIN_DATA/config.json + env
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
-  sensors.py             # sensor-item model + value providers (random for phase 1)
+  sensors.py             # sensor-item model + value providers (random | home_assistant)
+  home_assistant.py      # HA REST client, unit conversion, background poller + cache
   telemetry.py           # GET_TELEMETRY_DATA request parse + response build
   node.py                # SensorNode orchestration (transport-neutral)
   transport.py           # MeshTransport interface + LoopbackTransport (demo/tests)
   mesh_transport.py      # CompanionRawTransport: B-raw dedicated SENSOR node
   main.py                # entrypoint `openhop-sensor-node`
-tests/                   # pytest: cayenne, sensors, telemetry, node, config, main, mesh_transport
+tests/                   # pytest: cayenne, sensors, telemetry, node, config, main,
+                         #   mesh_transport, home_assistant (fake HA HTTP server)
 harness/                 # local test rig (docker repeater + plugin manager)
 scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 ```
@@ -249,4 +272,6 @@ Procedure with your `openhop_modem`:
   answering them would weaken replay protection.
 - [ ] Draft the **B-rpc** upstream PR (hosted sensor identity + scoped feed API),
       informed by the spike, so the wheel stays catalogue-installable.
-- [ ] Phase 2: HA entity mapping (MQTT discovery vs HA plugin).
+- [x] Phase 2: HA entity mapping — REST pull + cache (§4.1), unit/fake-HA tested
+      and smoke-run through the real entrypoint.
+- [ ] Run phase 2 against a live Home Assistant (real entities, token, units).

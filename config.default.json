@@ -12,6 +12,13 @@
     "companion_host": "127.0.0.1",
     "companion_port": 5001
   },
+  "home_assistant": {
+    "url": "",
+    "token": "",
+    "poll_interval_seconds": 30.0,
+    "max_age_seconds": 600.0,
+    "timeout_seconds": 10.0
+  },
   "items": [
     {"name": "temperature", "lpp_type": "temperature", "min": 18.0, "max": 26.0},
     {"name": "humidity", "lpp_type": "relative_humidity", "min": 35.0, "max": 65.0},

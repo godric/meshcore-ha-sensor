@@ -2,15 +2,19 @@
 
 Transport-neutral: the node answers decrypted telemetry requests and samples its
 items. How requests arrive and responses leave the process is the transport's
-job (see AGENT.md §4).
+job (see AGENT.md §4). When any item is sourced from Home Assistant, the node
+also runs the background :class:`HomeAssistantPoller` that feeds those items.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 
 from . import sensors, telemetry
 from .config import Settings
+from .home_assistant import HomeAssistantPoller
 from .sensors import SensorItem
 from .transport import MeshTransport
 
@@ -18,10 +22,23 @@ logger = logging.getLogger(__name__)
 
 
 class SensorNode:
-    def __init__(self, settings: Settings, transport: MeshTransport) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        transport: MeshTransport,
+        ha_poller: HomeAssistantPoller | None = None,
+    ) -> None:
         self.settings = settings
         self.transport = transport
-        self.items: list[SensorItem] = sensors.build_items(settings.items)
+        uses_ha = any(
+            item.get("source") == sensors.SOURCE_HOME_ASSISTANT for item in settings.items
+        )
+        if uses_ha and ha_poller is None:
+            ha_poller = HomeAssistantPoller(settings.home_assistant)
+        self.ha_poller = ha_poller if uses_ha else None
+        self.items: list[SensorItem] = sensors.build_items(settings.items, self.ha_poller)
+        self._ha_stop = asyncio.Event()
+        self._ha_task: asyncio.Task[None] | None = None
 
     def sample(self) -> list[tuple[int, str, float]]:
         """Sample every configured item now."""
@@ -34,12 +51,14 @@ class SensorNode:
         by the raw mesh transport (openhop_core prepends the reflected tag).
         """
         allowed = perm_mask & self.settings.telemetry_permissions
-        body = telemetry.build_telemetry_lpp(self.settings.battery_voltage, self.sample(), allowed)
+        readings = self.sample()
+        body = telemetry.build_telemetry_lpp(self.settings.battery_voltage, readings, allowed)
         logger.info(
-            "GET_TELEMETRY_DATA perm=0x%02X -> %d LPP bytes (%d items)",
+            "GET_TELEMETRY_DATA perm=0x%02X -> %d LPP bytes (%d/%d items)",
             allowed,
             len(body),
-            len(self.items) if allowed & telemetry.TELEM_PERM_ENVIRONMENT else 0,
+            len(readings) if allowed & telemetry.TELEM_PERM_ENVIRONMENT else 0,
+            len(self.items),
         )
         return body
 
@@ -65,16 +84,34 @@ class SensorNode:
             perm_mask=perm_mask,
         )
         logger.info(
-            "GET_TELEMETRY_DATA tag=0x%08X perm=0x%02X -> %d LPP bytes (%d items)",
+            "GET_TELEMETRY_DATA tag=0x%08X perm=0x%02X -> %d LPP bytes (%d/%d items)",
             req.tag,
             perm_mask,
             len(response) - 4,
             len(readings) if perm_mask & telemetry.TELEM_PERM_ENVIRONMENT else 0,
+            len(self.items),
         )
         return response
 
     async def start(self) -> None:
+        if self.ha_poller is not None:
+            logger.info(
+                "polling Home Assistant %s every %.0fs for %s",
+                self.settings.home_assistant.url,
+                self.settings.home_assistant.poll_interval_seconds,
+                ", ".join(self.ha_poller.entity_ids),
+            )
+            self._ha_stop.clear()
+            self._ha_task = asyncio.create_task(self.ha_poller.run(self._ha_stop))
         await self.transport.start(self)
 
     async def stop(self) -> None:
-        await self.transport.stop()
+        try:
+            await self.transport.stop()
+        finally:
+            if self._ha_task is not None:
+                self._ha_stop.set()
+                self._ha_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._ha_task
+                self._ha_task = None

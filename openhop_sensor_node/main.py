@@ -1,11 +1,10 @@
 """Service entrypoint: ``openhop-sensor-node``.
 
-Phase 1 scope: load config, build the dedicated sensor node, and run a demo loop
-that samples the configured items, encodes them as a MeshCore telemetry
-(CayenneLPP) payload, and logs it — proving the node "publishes a few items with
-random values". The RF transport that puts this node on the mesh is the open
-Path A/B decision (AGENT.md §4); until it is chosen, ``transport.mode`` defaults
-to ``none`` and the node runs in demo mode.
+Loads config, builds the dedicated sensor node (items sourced from random ranges
+or Home Assistant entities), and serves it over the configured transport:
+``companion_raw`` puts it on the mesh as a distinct SENSOR node via the
+Repeater's Companion bridge (AGENT.md §4); ``none`` (default) is a demo loop that
+samples, encodes, and logs the telemetry the node would return.
 """
 
 from __future__ import annotations
