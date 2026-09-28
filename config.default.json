@@ -1,0 +1,21 @@
+{
+  "node_name": "openhop-sensor",
+  "identity_key": "",
+  "latitude": 0.0,
+  "longitude": 0.0,
+  "battery_voltage": 4.1,
+  "telemetry_permissions": 7,
+  "poll_interval_seconds": 10.0,
+  "advert_interval_seconds": 3600.0,
+  "transport": {
+    "mode": "none",
+    "companion_host": "127.0.0.1",
+    "companion_port": 5001
+  },
+  "items": [
+    {"name": "temperature", "lpp_type": "temperature", "min": 18.0, "max": 26.0},
+    {"name": "humidity", "lpp_type": "relative_humidity", "min": 35.0, "max": 65.0},
+    {"name": "pressure", "lpp_type": "barometric_pressure", "min": 990.0, "max": 1030.0}
+  ],
+  "log_level": "INFO"
+}

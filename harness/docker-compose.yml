@@ -1,0 +1,25 @@
+# Local test rig for the openHop Virtual Sensor Node plugin.
+#
+# Runs the openHop Repeater + plugin manager with NO radio hardware
+# (radio_type: null in the mounted config). No device mounts, so this works on
+# macOS/Linux dev machines. Web UI + API on http://127.0.0.1:8000.
+#
+# Config is mounted from ./config-runtime (git-ignored), which `make up` seeds
+# from the tracked ./config.yaml template. The Repeater rewrites its config dir
+# (merge + generated jwt_secret) at runtime, so it must not be a tracked path.
+services:
+  openhop-repeater:
+    image: ${OPENHOP_REPEATER_IMAGE:-openhop/openhop-repeater:main}
+    container_name: openhop-sensor-harness
+    restart: unless-stopped
+    environment:
+      # Plugin manager runs by default in the image; keep it explicit.
+      OPENHOP_PLUGIN_MANAGER: "1"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./config-runtime:/etc/openhop_repeater
+      - harness-data:/var/lib/openhop_repeater
+
+volumes:
+  harness-data:

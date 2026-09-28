@@ -1,0 +1,22 @@
+# Research clones (protocol ground truth; re-fetch with scripts/fetch-research.sh)
+.research/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Harness runtime
+harness/.env
+harness/data/
+harness/config-runtime/
+
+# OS
+.DS_Store
