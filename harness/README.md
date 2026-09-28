@@ -74,9 +74,12 @@ make ps            # plugin status
 make logs          # tail plugin logs — you should see telemetry payloads logged
 ```
 
-Iterate: `make install` again after code changes (bumps are not required for a
-local reinstall of the same version; use `make disable && make enable` to
-restart).
+Iterate: **bump the version** (`pyproject.toml`, `openhop-plugin.json`,
+`openhop_sensor_node/__init__.py`) and `make install` again after code changes —
+reinstalling the *same* version keeps the previously installed package in the
+plugin venv, so new code is silently not deployed. `make install` also does not
+restart a running plugin: follow it with `make disable && make enable`, and check
+the plugin log shows a fresh "starting virtual sensor node" line.
 
 ## Testing the mesh path
 

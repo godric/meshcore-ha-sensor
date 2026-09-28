@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "openhop.sensor",
   "name": "Virtual Sensor Node",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Dedicated MeshCore sensor node: serves CayenneLPP telemetry from configurable items — random ranges or Home Assistant entities. transport.mode=companion_raw rides the Repeater's Companion bridge as a distinct SENSOR node (verified on-air); default 'none' runs a local demo.",
   "runtime": {
     "type": "python",

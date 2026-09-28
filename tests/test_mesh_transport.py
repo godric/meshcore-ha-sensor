@@ -39,7 +39,7 @@ from openhop_core.protocol.packet import Packet
 from openhop_core.protocol.packet_builder import PacketBuilder
 from openhop_core.protocol.utils import parse_advert_payload
 
-from openhop_sensor_node import cayenne_lpp, main
+from openhop_sensor_node import cayenne_lpp, main, mesh_transport
 from openhop_sensor_node.config import ConfigError, Settings
 from openhop_sensor_node.mesh_transport import CompanionRawTransport, MeshProtocolError
 from openhop_sensor_node.node import SensorNode
@@ -124,6 +124,52 @@ async def test_unknown_sender_not_answered(tmp_path):
     sensor_pub = bytes.fromhex(transport.public_key_hex)
     sender = LocalIdentity()  # never advertised
     assert await transport._handle_raw(_telemetry_req(sender, sensor_pub, int(time.time()))) is None
+
+
+def _advert(sender: LocalIdentity) -> bytes:
+    adv = PacketBuilder.create_advert(
+        sender, "s", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
+    )
+    return bytes(adv.write_to())
+
+
+async def test_restart_keeps_senders_and_replay_watermark(tmp_path):
+    first = _make(tmp_path)
+    sensor_pub = bytes.fromhex(first.public_key_hex)
+    sender = LocalIdentity()
+    await first._handle_raw(_advert(sender))
+    ts = int(time.time())
+    req = _telemetry_req(sender, sensor_pub, ts)
+    assert await first._handle_raw(req) is not None
+
+    # Restart (same data dir); the sender does NOT re-advertise.
+    second = _make(tmp_path)
+    assert await second._handle_raw(req) is None  # captured REQ still a replay
+    assert await second._handle_raw(_telemetry_req(sender, sensor_pub, ts + 1)) is not None
+
+
+async def test_unreadable_senders_file_is_ignored_then_rewritten(tmp_path):
+    path = tmp_path / mesh_transport.SENDERS_FILE
+    path.write_text("{not json")
+    transport = _make(tmp_path)  # must not raise: senders are re-learnable
+    assert transport._clients == {}
+    sender = LocalIdentity()
+    await transport._handle_raw(_advert(sender))
+    restarted = _make(tmp_path)
+    assert sender.get_public_key() in restarted._clients
+
+
+async def test_sender_table_evicts_least_recently_heard(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh_transport, "MAX_KNOWN_SENDERS", 2)
+    transport = _make(tmp_path)
+    old, recent, new = LocalIdentity(), LocalIdentity(), LocalIdentity()
+    await transport._handle_raw(_advert(old))
+    await transport._handle_raw(_advert(recent))
+    transport._clients[old.get_public_key()].last_seen -= 3600  # heard an hour ago
+    await transport._handle_raw(_advert(new))
+
+    kept = set(_make(tmp_path)._clients)  # after restart, from disk
+    assert kept == {recent.get_public_key(), new.get_public_key()}
 
 
 def test_build_advert_is_sensor_type(tmp_path):

@@ -59,6 +59,12 @@ Set it to a fixed seed to make the node's mesh address (its public key/hash)
 survives data wipes as long as you keep the value. `advert_interval_seconds`
 controls how often the node floods its SENSOR advert (default hourly).
 
+**Requesters must be heard once.** A telemetry request carries only a 1-byte
+sender hash, so the node answers only senders whose signed advert it has heard
+(like firmware contacts). Learned senders and their replay watermarks are kept in
+`$OPENHOP_PLUGIN_DATA/known_senders.json` (up to 1024; least-recently-heard
+evicted), so restarts and settings saves don't make your phone re-advertise.
+
 `lpp_type` accepts one of the six types openHop's telemetry encoder supports
 (`openhop_sensor_node/cayenne_lpp.py`): `temperature`, `relative_humidity`,
 `barometric_pressure`, `voltage`, `current`, `power`. Items are assigned

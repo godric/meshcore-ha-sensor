@@ -137,7 +137,10 @@ holds keys, plugin supplies semantic values):
   `Identity`/`CryptoUtils`). **Hardened:** command lock + response demux + OK/ERR
   confirmation + connection-invalidate on timeout/desync; single serial RX worker
   (bounded) so replay watermark + ADVERT/REQ order can't race; advert signature
-  verification; atomic 0600 identity persistence (refuses to rotate on a bad file).
+  verification; atomic 0600 identity persistence (refuses to rotate on a bad file);
+  learned senders + replay watermarks persisted to `known_senders.json` (bounded
+  1024, LRU by last verified advert; new sender / answered REQ written at once,
+  `last_seen` refreshes batched ≤1/min; unreadable file ignored, not fatal).
   Verified by unit + fake-TCP-server tests (`tests/test_mesh_transport.py`).
   **Caveats:** 0x88 truncates raw to `MAX_PAYLOAD_SIZE-3 = 173` bytes (fine for the
   small sensor REQ/RESPONSE, not lossless for every MeshCore packet); grants broad
@@ -245,10 +248,11 @@ Procedure with your `openhop_modem`:
    `$OPENHOP_PLUGIN_DATA/config.json`); enable it.
 4. Expected plugin logs: "connected to Companion bridge", "sent SENSOR advert".
 5. On the querying node (phone MeshCore app / second node): it must **advertise
-   first** — a REQ carries only the sender's 1-byte hash, so the plugin resolves
+   once** — a REQ carries only the sender's 1-byte hash, so the plugin resolves
    the sender only from a verified ADVERT it has heard. Expect a "learned sender
    0x.." log on the plugin. (If a REQ arrives from an unheard sender, the plugin
-   ignores it — same as firmware contacts.)
+   ignores it — same as firmware contacts.) Learned senders survive plugin
+   restarts ("restored N known sender(s)" at startup).
 6. The node should appear as type **Sensor** with the configured `node_name`.
    Request telemetry: expect "answered telemetry REQ (N-byte response)" and the
    CayenneLPP items decode to the random values. Replaying the same request must

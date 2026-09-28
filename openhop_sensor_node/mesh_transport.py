@@ -13,6 +13,11 @@ All MeshCore codec work (identity, packet parse/build, crypto, REQ->RESPONSE) is
 reused from ``openhop_core``; this module only bridges frames and wires the
 telemetry values in from the plugin's :class:`SensorNode`.
 
+Learned senders (pubkey + replay watermark) persist in
+``$OPENHOP_PLUGIN_DATA/known_senders.json`` so a plugin restart (e.g. a settings
+save) doesn't make requesters re-advertise before they are answered — firmware
+likewise keeps its contacts/ACL in flash.
+
 Status: verified on-air (EU/UK Narrow). The packet logic is unit-tested in
 ``tests/test_mesh_transport.py`` without a radio.
 """
@@ -21,11 +26,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import stat
 import struct
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -66,6 +73,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 IDENTITY_FILE = "sensor_identity.hex"
+SENDERS_FILE = "known_senders.json"
+# Every verified advert on the mesh is learned (a REQ only carries a 1-byte
+# sender hash), so bound the table; least-recently-heard senders are evicted.
+MAX_KNOWN_SENDERS = 1024
+# Refreshing last_seen on repeated adverts is batched to at most one write per
+# interval; new senders and answered REQs (watermark moves) are written at once.
+SENDERS_SAVE_INTERVAL = 60.0
 _BACKOFF = [1, 2, 4, 8, 15, 30]
 RX_QUEUE_MAX = 256  # bounded inbound OTA backlog
 
@@ -82,12 +96,13 @@ class SensorClient:
     been heard adverting.
     """
 
-    def __init__(self, pubkey: bytes) -> None:
+    def __init__(self, pubkey: bytes, last_seen: int = 0, last_timestamp: int = 0) -> None:
         self.id = Identity(pubkey)
         self.public_key = pubkey
         self.out_path = b""
         self.out_path_len = -1
-        self.last_timestamp = 0
+        self.last_timestamp = last_timestamp  # replay watermark (handler updates it)
+        self.last_seen = last_seen  # unix time of the last verified advert
 
     def is_guest(self) -> bool:
         # Base telemetry only unless the request's permission mask grants more;
@@ -127,6 +142,10 @@ class CompanionRawTransport(MeshTransport):
         # REQs; indexed by 1-byte hash (a list, since hashes can collide).
         self._clients: dict[bytes, SensorClient] = {}
         self._by_hash: dict[int, list[bytes]] = {}
+        self._senders_path = Path(data_dir) / SENDERS_FILE if data_dir else None
+        self._senders_dirty = False
+        self._senders_saved_at = 0.0  # monotonic
+        self._load_senders()
 
         self._node: SensorNode | None = None
         self._handler: ProtocolRequestHandler | None = None
@@ -193,14 +212,18 @@ class CompanionRawTransport(MeshTransport):
         except OSError:
             return None
 
+    @classmethod
+    def _write_seed(cls, path: Path, seed: bytes) -> None:
+        cls._atomic_write(path, seed.hex().encode("ascii"))
+
     @staticmethod
-    def _write_seed(path: Path, seed: bytes) -> None:
+    def _atomic_write(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # mkstemp creates 0600 in the target dir; fsync + atomic replace.
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".id-", suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as fh:
-                fh.write(seed.hex().encode("ascii"))
+                fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
@@ -230,6 +253,72 @@ class CompanionRawTransport(MeshTransport):
     @property
     def public_key_hex(self) -> str:
         return self._local.get_public_key().hex()
+
+    # ------------------------------------------------------------------ senders
+    def _load_senders(self) -> None:
+        """Restore learned senders; a bad file is logged and ignored (recoverable:
+        senders are re-learned from their next advert), never fatal."""
+        path = self._senders_path
+        if path is None or not path.is_file():
+            return
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            entries = doc["senders"]
+            if not isinstance(entries, list):
+                raise TypeError("'senders' is not a list")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("ignoring unreadable %s: %s", path, exc)
+            return
+        own = self._local.get_public_key()
+        loaded: list[SensorClient] = []
+        for entry in entries:
+            try:
+                pubkey = bytes.fromhex(entry["pubkey"])
+                last_seen = int(entry.get("last_seen", 0))
+                last_ts = int(entry.get("last_timestamp", 0))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if len(pubkey) != 32 or pubkey[0] in (0x00, 0xFF) or pubkey == own:
+                continue
+            if pubkey in self._clients:
+                continue
+            client = SensorClient(pubkey, last_seen, last_ts & 0xFFFFFFFF)
+            self._clients[pubkey] = client
+            loaded.append(client)
+        for client in sorted(loaded, key=lambda c: c.last_seen)[:-MAX_KNOWN_SENDERS]:
+            del self._clients[client.public_key]  # file over the cap: keep newest
+        for pubkey in self._clients:
+            self._by_hash.setdefault(pubkey[0], []).append(pubkey)
+        logger.info("restored %d known sender(s) from %s", len(self._clients), path)
+
+    def _save_senders(self, *, force: bool = False) -> None:
+        """Write the sender table if dirty; unforced writes are rate-limited."""
+        if self._senders_path is None or not self._senders_dirty:
+            return
+        if not force and time.monotonic() - self._senders_saved_at < SENDERS_SAVE_INTERVAL:
+            return
+        doc = {
+            "version": 1,
+            "senders": [
+                {"pubkey": pk.hex(), "last_seen": c.last_seen, "last_timestamp": c.last_timestamp}
+                for pk, c in self._clients.items()
+            ],
+        }
+        try:
+            self._atomic_write(self._senders_path, json.dumps(doc).encode("utf-8"))
+        except OSError as exc:
+            logger.warning("could not save %s: %s", self._senders_path, exc)
+            return
+        self._senders_dirty = False
+        self._senders_saved_at = time.monotonic()
+
+    def _evict_oldest_sender(self) -> None:
+        oldest = min(self._clients.values(), key=lambda c: c.last_seen).public_key
+        del self._clients[oldest]
+        bucket = self._by_hash[oldest[0]]
+        bucket.remove(oldest)
+        if not bucket:
+            del self._by_hash[oldest[0]]
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self, node: SensorNode) -> None:
@@ -265,6 +354,7 @@ class CompanionRawTransport(MeshTransport):
                 await self._task
             self._task = None
         self._close_writer()
+        self._save_senders(force=True)  # flush batched last_seen refreshes
 
     # ------------------------------------------------------------------ handlers
     def _get_clients(self, src_hash: int) -> list[SensorClient]:
@@ -298,6 +388,10 @@ class CompanionRawTransport(MeshTransport):
                 return None
             result = await self._handler(pkt)
             if result.authenticated and result.response is not None:
+                # The handler advanced this sender's replay watermark: persist it so
+                # a restart can't reopen a replay window.
+                self._senders_dirty = True
+                self._save_senders(force=True)
                 return bytes(result.response.write_to())
         return None
 
@@ -307,17 +401,29 @@ class CompanionRawTransport(MeshTransport):
             pubkey = bytes.fromhex(parsed["pubkey"])
         except Exception:  # noqa: BLE001 - untrusted advert payload
             return
-        if len(pubkey) != 32 or pubkey[0] in (0x00, 0xFF) or pubkey in self._clients:
+        if len(pubkey) != 32 or pubkey[0] in (0x00, 0xFF):
             return
         if pubkey == self._local.get_public_key():
             return  # our own re-flooded advert
+        now = int(time.time())
+        known = self._clients.get(pubkey)
+        if known is not None and now - known.last_seen < SENDERS_SAVE_INTERVAL:
+            return  # flood repeat of a just-seen advert; skip re-verifying
         # Reject unsigned/spoofed adverts so an attacker cannot poison hash->client
         # resolution (mirrors firmware AdvertHandler self-signed verification).
         if not self._advert_signature_ok(parsed, pubkey):
             logger.debug("dropping advert with bad signature (hash 0x%02X)", pubkey[0])
             return
-        self._clients[pubkey] = SensorClient(pubkey)
+        self._senders_dirty = True
+        if known is not None:
+            known.last_seen = now
+            self._save_senders()  # rate-limited; stop() flushes the rest
+            return
+        if len(self._clients) >= MAX_KNOWN_SENDERS:
+            self._evict_oldest_sender()
+        self._clients[pubkey] = SensorClient(pubkey, last_seen=now)
         self._by_hash.setdefault(pubkey[0], []).append(pubkey)
+        self._save_senders(force=True)
         logger.info("learned sender 0x%02X (%s…)", pubkey[0], pubkey.hex()[:12])
 
     @staticmethod
