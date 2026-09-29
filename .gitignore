@@ -13,10 +13,10 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
-# Harness runtime
-harness/.env
-harness/data/
-harness/config-runtime/
+# Local runtime: config (holds the HA token) and generated node state
+/config.yaml
+sensor_identity.hex
+known_senders.json
 
 # OS
 .DS_Store

@@ -1,0 +1,71 @@
+# openHop Virtual Sensor Node — example configuration.
+# Copy to config.yaml and edit:  cp config.example.yaml config.yaml
+# Omitted keys take their defaults (see README.md).
+
+# Name in the node's advert.
+node_name: openhop-sensor
+
+# Where the generated identity (sensor_identity.hex) and learned requesters
+# (known_senders.json) are stored. Relative to this file; unset = this file's directory.
+# data_dir: data
+
+# Fixed private-key seed (64 hex chars) for a stable node address. Empty = generate once.
+identity_key: ""
+
+# Node location in degrees; set both or neither. Sent as GPS on telemetry channel 1.
+latitude: null
+longitude: null
+
+# Most this node reveals to any requester: 0x01 base, 0x02 location, 0x04 items.
+telemetry_permissions: 7
+
+# How often the SENSOR advert is flooded.
+advert_interval_seconds: 3600
+
+# Demo mode only (transport.mode: none): how often telemetry is sampled and logged.
+poll_interval_seconds: 10
+
+transport:
+  # none: local demo that only logs telemetry.
+  # companion_raw: a real mesh node through a MeshCore companion (WiFi/TCP firmware).
+  mode: none
+  # Required for companion_raw: the companion's IP address or hostname.
+  companion_host: ""
+  # Stock companion firmware listens on 5000.
+  companion_port: 5000
+
+# Only needed if an item uses source: home_assistant.
+# HOME_ASSISTANT_URL / HOME_ASSISTANT_TOKEN environment variables override these.
+home_assistant:
+  url: ""
+  token: ""
+  poll_interval_seconds: 30
+  max_age_seconds: 600
+  timeout_seconds: 10
+
+items:
+  - name: temperature
+    lpp_type: temperature
+    min: 18.0
+    max: 26.0
+  - name: humidity
+    lpp_type: relative_humidity
+    min: 35.0
+    max: 65.0
+  - name: pressure
+    lpp_type: barometric_pressure
+    min: 990.0
+    max: 1030.0
+  # Home Assistant examples:
+  # - name: outside
+  #   source: home_assistant
+  #   entity_id: sensor.outside_temperature
+  # - name: lounge
+  #   source: home_assistant
+  #   entity_id: climate.lounge
+  #   attribute: current_temperature
+  #   lpp_type: temperature
+  #   unit: "°C"
+  #   channel: 3
+
+log_level: INFO

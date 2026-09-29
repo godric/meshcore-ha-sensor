@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# (Re)clone protocol ground-truth repos into .research/ (git-ignored).
-# These are the authoritative references while building the plugin; see AGENT.md.
+# (Re)clone protocol ground-truth into .research/ (git-ignored).
+# These are the authoritative references for the wire protocol; see AGENT.md.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,11 +15,9 @@ clone() { # url dir
 }
 
 clone https://github.com/meshcore-dev/MeshCore.git MeshCore
-clone https://github.com/openhop-dev/openhop_repeater.git openhop_repeater
-clone https://github.com/openhop-dev/openhop-nomad-plugin.git openhop-nomad-plugin
 
-# openhop_core is a pip library (not a repo). Unpack the Repeater's pinned
-# version for reference so AGENT.md citations resolve.
+# openhop_core is a pip library (not a repo). Unpack the pinned version for
+# reference so AGENT.md citations resolve.
 OHC_VER="${OHC_VER:-1.1.3}"
 if command -v pip3 >/dev/null 2>&1; then
   tmp="$(mktemp -d)"

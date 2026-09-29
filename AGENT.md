@@ -1,4 +1,4 @@
-# AGENT.md — openHop Virtual Sensor Node plugin
+# AGENT.md — openHop Virtual Sensor Node
 
 > Living design + working notes for this repository. **Keep this file updated**
 > as decisions change. It is the single source of truth for architecture,
@@ -6,9 +6,11 @@
 
 ## 1. Goal
 
-Build a **publishable openHop Repeater plugin** that puts a **dedicated,
-distinct MeshCore *sensor* node** on the mesh (its own name/identity, advertised
-as node type *Sensor*), which answers MeshCore telemetry queries.
+A **standalone app** that puts a **dedicated, distinct MeshCore *sensor* node**
+on the mesh (its own name/identity, advertised as node type *Sensor*), which
+answers MeshCore telemetry queries. It reaches the mesh through a **MeshCore
+companion radio** (stock `companion_radio` WiFi/TCP firmware) used as a raw radio.
+Configuration is a YAML file.
 
 - **Phase 1 (done, verified on-air):** the sensor node exposes a few items, each
   producing **random values**, encoded as MeshCore telemetry (CayenneLPP) and
@@ -17,8 +19,14 @@ as node type *Sensor*), which answers MeshCore telemetry queries.
   in §4.1; implemented, pending a run against a live HA instance.
 
 **Explicit product constraint (from the user):** the sensor MUST appear as a
-**separate, dedicated node** — NOT piggybacked on the Repeater's own identity or
-a hosted Companion's telemetry.
+**separate, dedicated node** — not piggybacked on another node's identity or a
+companion's own telemetry.
+
+History: this started as an openHop Repeater plugin riding the Repeater's
+companion frame server. On 2026-09-29 the user cut it over to a standalone app
+(YAML config, stock companion), because stock companion firmware exposes the same
+raw frames (§3.4). Plugin packaging, the Docker Repeater harness, and
+`$OPENHOP_PLUGIN_DATA` are gone; `openhop_core` stays as the codec library.
 
 ## 2. Ground-truth sources
 
@@ -26,11 +34,9 @@ Cloned read-only under `.research/` (git-ignored):
 
 | What | Path | Notes |
 |------|------|-------|
-| MeshCore firmware (protocol truth) | `.research/MeshCore` | C++; `examples/simple_sensor` is the reference sensor node |
-| openHop Repeater | `.research/openhop_repeater` | Python daemon; hosts identities, plugin manager |
-| openHop NOMAD plugin | `.research/openhop-nomad-plugin` | reference **external** plugin (Companion-client model) |
-| `openhop_core` 1.1.3 (unpacked wheel) | `.research/ohc113` | version the Repeater pins (`pyproject.toml`); citations below use it |
-| `openhop_core` 1.1.1 (unpacked wheel) | `.research/ohc` | NOMAD's pin; the key constants cited here match 1.1.3 in value (files otherwise differ) |
+| MeshCore firmware (protocol truth) | `.research/MeshCore` | C++; `examples/companion_radio` is the radio we drive, `examples/simple_sensor` the reference sensor node |
+| `openhop_core` 1.1.3 (unpacked wheel) | `.research/ohc113` | the pinned codec (`pyproject.toml`); citations below use it |
+| `openhop_core` 1.1.1 (unpacked wheel) | `.research/ohc` | older copy, not re-fetched; §3 cites a few constants from it that match 1.1.3 in value |
 
 Re-clone: see `scripts/fetch-research.sh`.
 
@@ -68,7 +74,7 @@ Re-clone: see `scripts/fetch-research.sh`.
 - Telemetry channels: `TELEM_CHANNEL_SELF=1`. Firmware always emits
   `addVoltage(channel 1, battery)` first, `addGPS(channel 1, …)` with LOCATION,
   then per-sensor entries on channels `2..N` (`EnvironmentSensorManager.cpp:246-679`).
-  **This plugin sends no battery entry** (a virtual node has none; base-only ⇒
+  **This node sends no battery entry** (a virtual node has none; base-only ⇒
   empty body) and sends GPS on ch1 (0x88, `cayenne_lpp.encode_gps`, altitude 0)
   only when `latitude`/`longitude` are set (null or 0/0 = unset).
 
@@ -89,88 +95,71 @@ Re-clone: see `scripts/fetch-research.sh`.
   location is set) + item entries exceed `MAX_TELEMETRY_LPP_BYTES` (128,
   deliberate headroom).
 
-### 3.4 Companion frame protocol (the NOMAD/phone model — NOT our path, see §4)
+### 3.4 Companion frame protocol (our transport)
 - Frame: `prefix(1) | len(u16 LE) | payload`. `'<' 0x3C` = app→node,
   `'>' 0x3E` = node→app. Payload[0] = command/response/push code; push codes ≥ `0x80`.
-  (`ohc/openhop_core/companion/constants.py:250-263`.)
-- Full CMD/RESP/PUSH tables in that file. A phone/Companion client can `CMD_SEND_TELEMETRY_REQ`
-  (=39) to **query others**; the node pushes back `PUSH_CODE_TELEMETRY_RESPONSE`
-  (=0x8B). There is **no command to *serve* your own telemetry** as the attached
-  client — the node answers on its own.
+  (`ohc113/openhop_core/companion/constants.py`; firmware
+  `src/helpers/esp32/SerialWifiInterface.cpp:91,144`.) Max payload
+  `MAX_FRAME_SIZE = 176` (`src/helpers/BaseSerialInterface.h:5`).
+- What we use, all present in stock `examples/companion_radio/MyMesh.cpp`:
+  - `CMD_APP_START` (1), ≥ 8 bytes → `RESP_CODE_SELF_INFO` (`:1043`). Handshake.
+  - `PUSH_CODE_LOG_RX_DATA` (0x88) `[code][snr*4][rssi][raw packet]`, pushed for
+    **every** received packet, before dedup, while a client is connected
+    (`MyMesh::logRxRaw :286`, called from `src/Dispatcher.cpp:199`). Packets with
+    `raw + 3 > MAX_FRAME_SIZE` are **dropped**, not truncated. Fine for the small
+    sensor ADVERT/REQ.
+  - `CMD_SEND_RAW_PACKET` (65) `[65][priority][wire packet]` → `tryParsePacket` →
+    `sendPacket`; `RESP_CODE_OK`, or `RESP_CODE_ERR` + `ERR_CODE_ILLEGAL_ARG` /
+    `TABLE_FULL` (`:1996`). Firmware without it answers `ERR_CODE_UNSUPPORTED_CMD`
+    (1). `openhop_core` dates it to companion protocol ver 12 (v1.15/1.16 dev
+    family, `constants.py:166`); present in v1.17.1.
+- A companion's *high-level* telemetry commands (`CMD_SEND_TELEMETRY_REQ` = 39 →
+  `PUSH_CODE_TELEMETRY_RESPONSE` = 0x8B) only **query others**; there is no
+  command to *serve* your own telemetry, and SELF_INFO hard-codes
+  `ADV_TYPE_CHAT` (`:1053`). Hence §4.
 
-## 4. Architecture decision (the crux)
+## 4. Architecture
 
-### What does NOT work
-1. **Companion-client plugin (NOMAD model).** A Repeater-hosted Companion's
-   `adv_type` is **forced to CHAT** — config `adv_type` is explicitly ignored
-   (`openhop_repeater/repeater/companion/utils.py:18`
-   `_COMPANION_IGNORED_BRIDGE_KEYS = {"max_channels","adv_type"}`). And its
-   *high-level* telemetry commands only *query* others, never *serve* your own.
-   → a hosted Companion cannot be a Sensor. (The *raw* bridge is a separate
-   capability — see B-raw below.)
-2. **Piggyback on the Repeater identity.** Only the `repeater` identity is
-   registered for telemetry (`repeater/main.py:738`), answered from the internal
-   `sensor_manager` (`handler_helpers/protocol_request.py:265-307`). That is the
-   Repeater's *own* node, not a separate node. **Rejected by product constraint.**
-3. **Internal `repeater/sensors/<type>.py` module** (`docs/adding_sensors.md`).
-   Real + documented, but feeds the Repeater's own identity telemetry, not a
-   dedicated node. Also not an installable wheel. **Rejected.**
+### Why a dedicated node over a raw companion
+- A companion identifies as *Chat* and cannot serve telemetry (§3.4), so the
+  companion itself cannot be the sensor.
+- Instead the app **holds its own sensor keypair** and uses the companion as a
+  raw radio: it watches 0x88 for ADVERTs (learn requester pubkeys) and REQs to its
+  1-byte hash, and injects its own SENSOR ADVERTs and encrypted RESPONSEs with
+  CMD 65. The companion firmware ignores packets for our hash (not its identity).
+- Codec reused from `openhop_core`: `ProtocolRequestHandler` for REQ→RESPONSE,
+  `PacketBuilder.create_advert`, `Identity`/`CryptoUtils`.
+- **Hardened:** command lock + response demux + OK/ERR confirmation +
+  connection-invalidate on timeout/desync; single RX worker (bounded) so replay
+  watermark + ADVERT/REQ order can't race; advert signature verification; atomic
+  0600 identity persistence (refuses to rotate on a bad file); learned senders +
+  replay watermarks persisted to `known_senders.json` (bounded 1024, LRU by last
+  verified advert; new sender / answered REQ written at once, `last_seen`
+  refreshes batched ≤1/min; unreadable file ignored, not fatal). Verified by unit
+  + fake-TCP-server tests (`tests/test_mesh_transport.py`).
 
-### Hard RF constraint
-- The MeshCore Wi-Fi/USB modem transport is **single-client**: a new TCP client
-  **evicts** the previous one (`MeshCore .../SerialWifiInterface.cpp:56-65`). So a
-  standalone plugin node and a Repeater **cannot share one modem** over TCP.
+### Companion constraints
+- **Single TCP client.** `SerialWifiInterface` evicts the previous client when a
+  new one connects (`SerialWifiInterface.cpp:57-65`). The app reconnects with
+  backoff, so a phone on the same WiFi companion ping-pongs with it. Stock WiFi
+  builds (e.g. `Heltec_v3_companion_radio_wifi`) define no `BLE_PIN_CODE` →
+  no BLE. ⇒ the companion is **dedicated** to this app.
+- **Custom multi-interface builds are unsafe to share.** `MultiSerialInterface`
+  (`src/helpers/MultiSerialInterface.h:160`) writes every frame to every
+  interface, so another client's `RESP_CODE_OK/ERR` could be taken as the reply
+  to our CMD 65 (and vice versa). Not supported.
+- The companion keeps advertising its own *Chat* identity. Harmless.
+- Grants broad raw-RF injection to whoever reaches the TCP port; the firmware
+  has no auth. Keep the companion on a trusted network.
 
-### Direction: Path B (user decision) — dedicated plugin-owned SENSOR node
-Invariant: the plugin MUST own the sensor **value logic** (random now, HA later);
-openHop must not contain sensor logic. Where the **identity/keys** live is the key
-tradeoff between the two mechanisms (B-raw: plugin holds keys; B-rpc: Repeater
-holds keys, plugin supplies semantic values):
-
-- **B-raw — ride the existing raw Companion bridge (no openHop change). IMPLEMENTED
-  (`openhop_sensor_node/mesh_transport.py`, `transport.mode=companion_raw`).**
-  The Repeater pushes *all* OTA RX to connected companion clients as
-  `PUSH_CODE_LOG_RX_DATA` (0x88) pre-dedup (`main.py:747`, `frame_server/push.py:362`),
-  and `CMD_SEND_RAW_PACKET` (65) transmits a complete wire packet **verbatim** on
-  the shared radio (`frame_server/commands_messaging.py:642` → `base_send.py:626` →
-  `RepeaterCompanionBridge` `packet_injector`). The plugin holds its **own** sensor
-  keypair, watches 0x88 for REQs to its hash, and injects encrypted RESPONSE/ADVERT
-  packets — a distinct SENSOR node using the Repeater as a dumb radio bridge (also
-  sidesteps the single-client modem limit). Reuses `openhop_core` as codec
-  (`ProtocolRequestHandler` for REQ→RESPONSE, `PacketBuilder.create_advert`,
-  `Identity`/`CryptoUtils`). **Hardened:** command lock + response demux + OK/ERR
-  confirmation + connection-invalidate on timeout/desync; single serial RX worker
-  (bounded) so replay watermark + ADVERT/REQ order can't race; advert signature
-  verification; atomic 0600 identity persistence (refuses to rotate on a bad file);
-  learned senders + replay watermarks persisted to `known_senders.json` (bounded
-  1024, LRU by last verified advert; new sender / answered REQ written at once,
-  `last_seen` refreshes batched ≤1/min; unreadable file ignored, not fatal).
-  Verified by unit + fake-TCP-server tests (`tests/test_mesh_transport.py`).
-  **Caveats:** 0x88 truncates raw to `MAX_PAYLOAD_SIZE-3 = 173` bytes (fine for the
-  small sensor REQ/RESPONSE, not lossless for every MeshCore packet); grants broad
-  raw-RF injection. **The on-air loop (real modem) is NOT yet exercised** — see §7.
-- **B-rpc — narrow upstream telemetry-provider hook (PR).** openHop hosts the
-  sensor identity (owns keys/routing/crypto/LPP encoding); on an inbound
-  `GET_TELEMETRY_DATA` it calls the plugin with request metadata (sender,
-  permissions, deadline) — or reads a pushed last-value cache — and the plugin
-  returns **semantic** readings (item id/type/value), never raw packets. Safer,
-  smaller plugin, keeps the wheel catalogue-installable; needs a Repeater PR and
-  a **scoped feed credential / local socket** (NOT the admin-equivalent REST
-  token).
-
-Rejected earlier alternative **Path A** (plugin owns the modem via `TCPLoRaRadio`)
-conflicts with the single-client modem constraint above — a co-running Repeater
-can't share that modem.
-
-**Status: B-raw works on-air.** The phase-1 telemetry core + the **B-raw** mesh
-transport are implemented, unit/fake-server tested, AND **verified on real RF**
-(EU/UK Narrow, via an openHop modem): the plugin runs as a dedicated SENSOR node
-(its own key), floods a SENSOR advert that other nodes discover, learns a
-requester from its signed advert, and answers a live `GET_TELEMETRY_DATA` from a
-phone with the CayenneLPP values — while the Repeater keeps the single modem.
-Observed on-air, low priority: ~a few seconds from REQ to injected RESPONSE
-(command-lock/airtime), and clients that retry the *same* timestamp are correctly
-dropped as replays (a lost first reply then yields nothing until a new request).
+**Status:** the transport is verified on real RF (EU/UK Narrow) through an
+openHop Repeater's companion frame server, which implements the same frames as
+stock firmware. The node was discovered as a Sensor, learned a requester from its
+advert, and answered a live `GET_TELEMETRY_DATA` from a phone. Against a
+**stock** companion it is verified only against the firmware source + a fake
+stock-framed TCP server; an on-air run is pending (§7). Observed on-air, low
+priority: ~a few seconds from REQ to injected RESPONSE (command lock/airtime),
+and clients that retry the *same* timestamp are correctly dropped as replays.
 
 ### 4.1 Phase 2: Home Assistant value source (`home_assistant.py`)
 - **Pull via HA REST** (`GET /api/states/<entity_id>`, bearer long-lived token),
@@ -195,104 +184,83 @@ dropped as replays (a lost first reply then yields nothing until a new request).
   Providers return `(lpp_type, value)`, and the
   payload budget counts inferred items at `MAX_ENTRY_SIZE`. Attribute items need
   an explicit `lpp_type`. Log on state change only, so a down HA doesn't flood
-  the plugin log.
+  the log.
 - **Channels:** item `channel` (2..255, default 2) bundles readings like firmware
   (one sensor → one channel, several types). Same-type readings on one channel
   are allowed (user's call; firmware never emits them) and sent in config order —
   unverified how the MeshCore app displays duplicates. Readings are emitted
   grouped by channel.
-- Token lives in `config.json` (plugin settings API/UI is the only config channel
-  the plugin manager offers; it passes no custom env). Admin Repeater tokens can
-  read it — document: use a dedicated HA user.
+- Token lives in the YAML config (or `HOME_ASSISTANT_TOKEN`); README tells users
+  to `chmod 600` it and use a dedicated HA user. `/config.yaml` is git-ignored.
 
 ## 5. Repo layout
 
 ```
-openhop-plugin.json      # plugin manifest (schema 1)
-config.default.json      # seeded to $OPENHOP_PLUGIN_DATA/config.json on install
-pyproject.toml           # wheel build (setuptools); data-files ship manifest+defaults
+config.example.yaml      # commented example config (drift-checked against DEFAULTS)
+pyproject.toml           # setuptools; console script `openhop-sensor-node`
 openhop_sensor_node/
-  config.py              # Settings: load from $OPENHOP_PLUGIN_DATA/config.json + env
+  config.py              # Settings: YAML file (+ env overrides), data_dir resolution
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
   sensors.py             # sensor-item model + value providers (random | home_assistant)
   home_assistant.py      # HA REST client, unit conversion, background poller + cache
   telemetry.py           # GET_TELEMETRY_DATA request parse + response build
   node.py                # SensorNode orchestration (transport-neutral)
   transport.py           # MeshTransport interface + LoopbackTransport (demo/tests)
-  mesh_transport.py      # CompanionRawTransport: B-raw dedicated SENSOR node
-  main.py                # entrypoint `openhop-sensor-node`
+  mesh_transport.py      # CompanionRawTransport: dedicated SENSOR node via a companion
+  main.py                # CLI entrypoint `openhop-sensor-node --config PATH`
 tests/                   # pytest: cayenne, sensors, telemetry, node, config, main,
                          #   mesh_transport, home_assistant (fake HA HTTP server)
-harness/                 # local test rig (docker repeater + plugin manager)
 scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 ```
 
-## 6. Local test harness
+## 6. Config + running locally
+- `openhop-sensor-node --config PATH` (default `./config.yaml`). Missing/invalid
+  config → exit 2 with `configuration error: …`.
+- `data_dir` (identity + known senders) defaults to the config file's directory;
+  a relative `data_dir` resolves against it, never the cwd.
+- `transport.mode`: `none` (aliases `loopback`, `demo`) or `companion_raw`
+  (aliases `companion`, `raw`), normalized in `config._parse_transport`.
+  `companion_host` is required for `companion_raw`; port defaults to `5000`.
+- `make smoke` decodes what `config.example.yaml` would serve; `make run` runs
+  `./config.yaml`. With `transport.mode: none` the demo loop logs telemetry every
+  `poll_interval_seconds` without any radio.
 
-See `harness/README.md`. Summary:
-- `make -C harness up` runs `openhop/openhop-repeater:main` in Docker with the
-  **plugin manager enabled** and `radio_type: null` (boots without RF) so we can
-  validate install/enable/logs quickly. Web/API on `http://127.0.0.1:8000`.
-- `make build` builds the wheel; `make install` uploads it via
-  `POST /api/plugins/install`; `make enable` / `make logs` drive lifecycle.
-- API token: `make token` reads it from the running container.
-- The no-RF harness validates plugin **lifecycle + demo telemetry** only
-  (`transport.mode=none`); it does not put the node on a mesh. Use §7 for that.
-
-## 7. On-air B-raw spike (needs the real modem)
-
-Proven locally (`tests/test_mesh_transport.py`): handshake, SENSOR advert
-build/inject (OK), REQ→RESPONSE decrypt, replay reject, ERR/oversized handling.
-**Verified on-air** (EU/UK Narrow via an openHop modem): SENSOR advert TX'd and
-discovered by other nodes as type Sensor; a phone's `GET_TELEMETRY_DATA` was
-answered with the CayenneLPP values (path-return over FLOOD). Procedure below
-reproduces it.
-
-Procedure with your `openhop_modem`:
-1. Point the harness Repeater at the modem: in `harness/config.yaml` set
-   `radio_type: modem_tcp` with `modem_tcp.host/port/token`, then **delete
-   `harness/config-runtime/`** so `make up` re-seeds from the edited template
-   (the runtime copy is otherwise kept). The plugin does NOT open the modem
-   itself — it rides the Repeater's radio, so the single-client limit is not hit.
-2. Add a Companion identity as the plugin's bridge, under `identities.companions`:
-   `{ name: sensor-bridge, identity_key: <64-hex seed>, settings: { tcp_port: 5001,
-   bind_address: 127.0.0.1 } }`. **Bind to loopback** — this frame server permits
-   raw packet injection and must not be exposed on the LAN. It is only the plugin's
-   radio bridge; we never advertise it. (Generate `identity_key` via the Repeater
-   UI/API, or a 32-byte/64-hex seed.)
-3. Configure the plugin: `transport.mode=companion_raw`,
-   `companion_host=127.0.0.1`, `companion_port=5001` (plugin settings API or
-   `$OPENHOP_PLUGIN_DATA/config.json`); enable it.
-4. Expected plugin logs: "connected to Companion bridge", "sent SENSOR advert".
-5. On the querying node (phone MeshCore app / second node): it must **advertise
-   once** — a REQ carries only the sender's 1-byte hash, so the plugin resolves
-   the sender only from a verified ADVERT it has heard. Expect a "learned sender
-   0x.." log on the plugin. (If a REQ arrives from an unheard sender, the plugin
-   ignores it — same as firmware contacts.) Learned senders survive plugin
-   restarts ("restored N known sender(s)" at startup).
-6. The node should appear as type **Sensor** with the configured `node_name`.
+## 7. On-air procedure with a stock companion
+1. Flash a MeshCore `*_companion_radio_wifi` build (current release: needs CMD 65)
+   with `WIFI_SSID`/`WIFI_PWD` set; note its IP (shown on the display, or from
+   your router).
+2. Config: `transport: {mode: companion_raw, companion_host: <ip>}`; run the app.
+   Do not connect a phone app to this companion (single client, §4).
+3. Expected logs: "connected to companion", "sent SENSOR advert". A
+   "does not support CMD_SEND_RAW_PACKET" warning means the firmware is too old.
+4. On the querying node (phone MeshCore app via a *different* companion / second
+   node): it must **advertise once**. A REQ carries only the sender's 1-byte
+   hash, so the app resolves the sender only from a verified ADVERT it has heard.
+   Expect "learned sender 0x..". Learned senders survive restarts ("restored N
+   known sender(s)").
+5. The node should appear as type **Sensor** with the configured `node_name`.
    Request telemetry: expect "answered telemetry REQ (N-byte response)" and the
-   CayenneLPP items decode to the random values. Replaying the same request must
-   NOT produce a second response.
+   CayenneLPP items decode to the configured values. Replaying the same request
+   must NOT produce a second response.
 
 ## 8. Conventions
 - Python ≥ 3.10, `ruff` (line-length 100), `pytest` (+ `pytest-asyncio`).
-- Runtime dep: `openhop-core==1.1.3` (MeshCore codec: packets/crypto/identity/LPP),
-  pinned to the Repeater's version so wire formats match. The phase-1 telemetry
-  core (`cayenne_lpp`, `sensors`, `telemetry`) stays import-light and is checked
-  byte-for-byte against the authoritative encoder via `scripts/check_lpp_parity.py`.
+- Runtime deps: `openhop-core==1.1.3` (MeshCore codec: packets/crypto/identity/LPP),
+  pinned so wire formats stay what was verified on-air; `PyYAML` for config. The
+  phase-1 telemetry core (`cayenne_lpp`, `sensors`, `telemetry`) stays
+  import-light and is checked byte-for-byte against the authoritative encoder via
+  `scripts/check_lpp_parity.py`.
 - Do not commit `.research/` (git-ignored).
 
 ## 9. Open questions / TODO
-- [x] ~~Run the §7 on-air spike~~ — **done**: SENSOR advert + live telemetry query
-      answered over real RF (EU/UK Narrow).
+- [x] ~~Run the on-air spike~~ — **done** (via openHop Repeater bridge): SENSOR
+      advert + live telemetry query answered over real RF (EU/UK Narrow).
+- [ ] Run §7 against a **stock** WiFi companion.
 - [ ] Polish observed on-air: reduce REQ→RESPONSE latency (low priority; likely
       command lock + airtime, unmeasured).
 - Same-timestamp retries are **intentionally dropped**: firmware does the same
   (`simple_sensor/SensorMesh.cpp:533`, `timestamp > from->last_timestamp`);
   answering them would weaken replay protection.
-- [ ] Draft the **B-rpc** upstream PR (hosted sensor identity + scoped feed API),
-      informed by the spike, so the wheel stays catalogue-installable.
 - [x] Phase 2: HA entity mapping — REST pull + cache (§4.1), unit/fake-HA tested
       and smoke-run through the real entrypoint.
 - [ ] Run phase 2 against a live Home Assistant (real entities, token, units).

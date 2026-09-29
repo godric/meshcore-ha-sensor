@@ -1,4 +1,4 @@
-"""Local verification of the B-raw mesh transport WITHOUT a radio.
+"""Local verification of the companion mesh transport WITHOUT a radio.
 
 Drives the testable core (`_handle_raw`, `build_advert`) with real openhop_core
 packets: a simulated sender learns our node via an ADVERT, sends a GET_TELEMETRY
@@ -206,8 +206,7 @@ async def test_forged_advert_rejected(tmp_path):
     assert sender.get_public_key() not in transport._clients
 
 
-async def test_raw_transport_serves_and_stops(tmp_path, monkeypatch):
-    monkeypatch.delenv("OPENHOP_PLUGIN_DATA", raising=False)
+async def test_raw_transport_serves_and_stops():
     settings = Settings.load(
         {
             "transport": {"mode": "companion_raw", "companion_host": "127.0.0.1", "companion_port": 0},

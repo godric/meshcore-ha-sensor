@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Loopback smoke test: build the sensor node from config.default.json, issue a
+"""Loopback smoke test: build the sensor node from config.example.yaml, issue a
 full-permission GET_TELEMETRY_DATA over the loopback transport, and print the
-decoded CayenneLPP telemetry. No Repeater or modem required.
+decoded CayenneLPP telemetry. No companion radio required.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 
 from openhop_sensor_node import cayenne_lpp, telemetry
@@ -17,8 +16,7 @@ from openhop_sensor_node.transport import LoopbackTransport
 
 
 async def main() -> int:
-    defaults = json.loads((Path(__file__).resolve().parents[1] / "config.default.json").read_text())
-    settings = Settings.load(defaults)
+    settings = Settings.from_file(Path(__file__).resolve().parents[1] / "config.example.yaml")
     node = SensorNode(settings, LoopbackTransport())
     await node.start()
 

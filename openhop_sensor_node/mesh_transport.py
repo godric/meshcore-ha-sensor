@@ -1,25 +1,21 @@
-"""B-raw mesh transport: a dedicated MeshCore SENSOR node over the Repeater's
-raw Companion bridge (AGENT.md §4).
+"""Mesh transport: a dedicated MeshCore SENSOR node through a companion radio.
 
-The plugin holds its OWN sensor keypair and uses the Repeater's Companion frame
-server purely as a radio bridge:
+The app holds its OWN sensor keypair and uses a MeshCore companion's TCP frame
+interface (stock ``companion_radio`` WiFi firmware) purely as a radio:
 - inbound OTA arrives as ``PUSH_CODE_LOG_RX_DATA`` (0x88) frames — we parse each
   packet, learn sender pubkeys from ADVERTs, and answer ``GET_TELEMETRY_DATA``
   REQs addressed to our hash;
 - outbound packets (our SENSOR self-adverts and telemetry RESPONSEs) are injected
-  verbatim via ``CMD_SEND_RAW_PACKET`` (65).
+  verbatim via ``CMD_SEND_RAW_PACKET`` (65), which needs a recent firmware.
 
 All MeshCore codec work (identity, packet parse/build, crypto, REQ->RESPONSE) is
 reused from ``openhop_core``; this module only bridges frames and wires the
-telemetry values in from the plugin's :class:`SensorNode`.
+telemetry values in from :class:`SensorNode`.
 
 Learned senders (pubkey + replay watermark) persist in
-``$OPENHOP_PLUGIN_DATA/known_senders.json`` so a plugin restart (e.g. a settings
-save) doesn't make requesters re-advertise before they are answered — firmware
-likewise keeps its contacts/ACL in flash.
-
-Status: verified on-air (EU/UK Narrow). The packet logic is unit-tested in
-``tests/test_mesh_transport.py`` without a radio.
+``<data_dir>/known_senders.json`` so a restart doesn't make requesters
+re-advertise before they are answered — firmware likewise keeps its
+contacts/ACL in flash.
 """
 
 from __future__ import annotations
@@ -39,6 +35,7 @@ from typing import TYPE_CHECKING
 from openhop_core.companion.constants import (
     CMD_APP_START,
     CMD_SEND_RAW_PACKET,
+    ERR_CODE_UNSUPPORTED_CMD,
     FRAME_INBOUND_PREFIX,
     FRAME_OUTBOUND_PREFIX,
     MAX_PAYLOAD_SIZE,
@@ -511,7 +508,13 @@ class CompanionRawTransport(MeshTransport):
             return False
         if frame[0] != RESP_CODE_OK:
             err = frame[1] if len(frame) > 1 else -1
-            logger.warning("raw inject rejected: resp 0x%02X err=%s", frame[0], err)
+            if err == ERR_CODE_UNSUPPORTED_CMD:
+                logger.warning(
+                    "companion firmware does not support CMD_SEND_RAW_PACKET (65); "
+                    "update it to a current MeshCore companion release"
+                )
+            else:
+                logger.warning("raw inject rejected: resp 0x%02X err=%s", frame[0], err)
             return False
         return True
 
@@ -531,7 +534,7 @@ class CompanionRawTransport(MeshTransport):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - any connection error -> reconnect
-                logger.warning("mesh bridge connection lost: %s", exc)
+                logger.warning("companion connection lost: %s", exc)
             if self._stop.is_set():
                 break
             delay = _BACKOFF[min(index, len(_BACKOFF) - 1)]
@@ -550,13 +553,13 @@ class CompanionRawTransport(MeshTransport):
         advert_task: asyncio.Task | None = None
         stop_task: asyncio.Task | None = None
         try:
-            # App-start handshake; the bridge must reply with SELF_INFO before we serve.
+            # App-start handshake; the companion must reply with SELF_INFO before we serve.
             await self._command(
                 bytes([CMD_APP_START]) + b"\x00" * 7,
                 label="app_start",
                 expected={RESP_CODE_SELF_INFO},
             )
-            logger.info("connected to Companion bridge %s:%s", self._host, self._port)
+            logger.info("connected to companion %s:%s", self._host, self._port)
             advert_task = asyncio.create_task(self._advert_loop(), name="mesh-advert")
             stop_task = asyncio.create_task(self._stop.wait())
             done, _ = await asyncio.wait(

@@ -1,57 +1,83 @@
 # openHop Virtual Sensor Node
 
-An [openHop Repeater](https://github.com/openhop-dev/openhop_repeater) plugin whose
-**goal** is a **dedicated MeshCore sensor node** on the mesh — a distinct node (its
-own name/identity, advertised as node type *Sensor*) that answers MeshCore
-telemetry queries.
+A standalone app that puts a **dedicated MeshCore sensor node** on the mesh — a
+distinct node (its own name/identity, advertised as node type *Sensor*) that
+answers MeshCore telemetry queries with values from **Home Assistant** entities
+or random ranges. It uses a MeshCore **companion radio** (stock WiFi/TCP
+firmware) as its radio. No sensor firmware to write.
 
-- **Phase 1 (done):** the node exposes configurable items, each producing
-  **random values**, encoded as MeshCore telemetry (CayenneLPP).
-- **Phase 2 (implemented, not yet run against a live HA):** items can be sourced
-  from **Home Assistant** entities (REST API, see below).
+> **Status:** the telemetry core and mesh transport are unit-tested, and the node
+> has been verified on real RF (EU/UK Narrow): other nodes discover it as a
+> Sensor and a phone's telemetry request is answered. That on-air run went
+> through an openHop Repeater's companion bridge, which speaks the same frames as
+> stock firmware. A run against a stock companion is still pending. The Home
+> Assistant source is tested against a fake HA server, not yet a live one.
 
-> **Status: phase 1 works on-air.** Two layers are implemented and tested: (1) the
-> telemetry core (CayenneLPP encoding byte-verified against `openhop_core`, the
-> `GET_TELEMETRY_DATA` codec, sensor items); and (2) the **B-raw** mesh transport
-> (`transport.mode=companion_raw`) — a dedicated SENSOR node that rides the
-> Repeater's raw Companion bridge, with its own keypair, `ADV_TYPE_SENSOR`
-> self-adverts, and encrypted telemetry replies. Verified on real RF (EU/UK
-> Narrow): other nodes discover it as a Sensor and a phone's telemetry request is
-> answered. Reproduce with [`AGENT.md`](AGENT.md) §7. `transport.mode=none` is a
-> demo mode that just samples and logs telemetry locally.
+## How it works
 
-## Why a dedicated node (not a Companion)
+A companion's own advert type is always *Chat*, and its high-level telemetry
+commands only *query* other nodes. They never *serve* your own. So this app runs
+its own MeshCore node (own keypair, `ADV_TYPE_SENSOR` adverts, encrypted
+replies) and uses the companion only as a raw radio over its TCP frame interface:
 
-A Repeater-hosted Companion's advert type is forced to *Chat*, and the Companion
-frame protocol's high-level telemetry commands only *query* others, never *serve*
-your own — so a Companion cannot be a sensor. This plugin therefore runs its own
-MeshCore node, using the Repeater's Companion frame server as a raw radio bridge
-(0x88 raw RX + `CMD_SEND_RAW_PACKET`). Full rationale and the alternative upstream
-"B-rpc" hook are in `AGENT.md` §4.
+- every received packet arrives as a `PUSH_CODE_LOG_RX_DATA` (0x88) frame;
+- the node's adverts and telemetry replies are sent with `CMD_SEND_RAW_PACKET` (65).
+
+## Companion requirements
+
+- **MeshCore `companion_radio` firmware with WiFi/TCP** (e.g. the
+  `*_companion_radio_wifi` builds, which listen on TCP port `5000`). Those
+  builds take your WiFi network as the `WIFI_SSID` / `WIFI_PWD` build flags.
+- **A current firmware.** `CMD_SEND_RAW_PACKET` is recent. Older firmware
+  answers "unsupported". The app logs `companion firmware does not support
+  CMD_SEND_RAW_PACKET` and never advertises.
+- **The companion is dedicated to this app.** The firmware's TCP interface
+  takes only one client, and a new connection drops the previous one. If your
+  phone app connects over WiFi, the two keep kicking each other off. The WiFi
+  builds have no Bluetooth, so use a separate companion for your phone.
+- The companion still advertises its own *Chat* identity next to the sensor.
+  That is harmless.
+
+## Install & run
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install .
+cp config.example.yaml config.yaml   # then edit it
+.venv/bin/openhop-sensor-node --config config.yaml
+```
+
+`--config` defaults to `config.yaml` in the current directory. A missing or
+invalid config stops the app with exit code 2 and a `configuration error: …`
+message rather than serving bad telemetry. Stop it with Ctrl-C / SIGTERM. To run it as a
+service, point a systemd unit (or similar) at the same command.
 
 ## Configuration
 
-Config lives in `$OPENHOP_PLUGIN_DATA/config.json` (seeded from
-`config.default.json` on install; edit it in the Repeater's plugin settings).
-Omitted keys take their defaults. It is checked at startup: an invalid config
-stops the plugin with an error in its log rather than serving bad telemetry.
+Config is a YAML file. Omitted keys take their defaults. See
+[`config.example.yaml`](config.example.yaml) for a commented starting point.
 Example:
 
-```json
-{
-  "node_name": "balcony-weather",
-  "latitude": 51.5074,
-  "longitude": -0.1278,
-  "transport": {"mode": "companion_raw"},
-  "home_assistant": {"url": "http://homeassistant.local:8123", "token": "<long-lived access token>"},
-  "items": [
-    {"name": "outside", "source": "home_assistant", "entity_id": "sensor.outside_temperature"},
-    {"name": "wind speed", "source": "home_assistant", "entity_id": "sensor.ws90_wind_speed", "channel": 3},
-    {"name": "lounge", "lpp_type": "temperature", "channel": 4, "source": "home_assistant",
-     "entity_id": "climate.lounge", "attribute": "current_temperature", "unit": "°C"},
-    {"name": "demo", "lpp_type": "relative_humidity", "channel": 5, "min": 35.0, "max": 65.0}
-  ]
-}
+```yaml
+node_name: balcony-weather
+latitude: 51.5074
+longitude: -0.1278
+transport:
+  mode: companion_raw
+  companion_host: 192.168.1.50
+home_assistant:
+  url: http://homeassistant.local:8123
+  token: <long-lived access token>
+items:
+  - {name: outside, source: home_assistant, entity_id: sensor.outside_temperature}
+  - {name: wind speed, source: home_assistant, entity_id: sensor.ws90_wind_speed, channel: 3}
+  - name: lounge
+    source: home_assistant
+    entity_id: climate.lounge
+    attribute: current_temperature
+    lpp_type: temperature
+    unit: "°C"
+    channel: 4
+  - {name: demo, lpp_type: relative_humidity, channel: 5, min: 35.0, max: 65.0}
 ```
 
 ### Top-level keys
@@ -59,6 +85,7 @@ Example:
 | Key | Default | Meaning |
 |---|---|---|
 | `node_name` | `"openhop-sensor"` | Name in the node's advert. |
+| `data_dir` | config file's directory | Where the generated identity and learned requesters are stored. Relative paths are relative to the config file. |
 | `identity_key` | `""` | Node private-key seed, 64 hex chars. Empty = generate once (see below). |
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
@@ -71,11 +98,11 @@ Example:
 
 Environment variables named after a key in upper case (`NODE_NAME`, `LATITUDE`,
 `LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`,
-`POLL_INTERVAL_SECONDS`, `LOG_LEVEL`) override `config.json`.
+`POLL_INTERVAL_SECONDS`, `LOG_LEVEL`) override the config file.
 
 **`identity_key`** — the sensor node's own private-key seed. Leave empty to
-auto-generate once and persist it at `$OPENHOP_PLUGIN_DATA/sensor_identity.hex`.
-Set it to a fixed seed to make the node's mesh address (its public key/hash)
+auto-generate once and persist it at `<data_dir>/sensor_identity.hex` (mode
+0600). Set it to a fixed seed to make the node's mesh address (its public key/hash)
 **stable and portable** — it then takes precedence over the on-disk file and
 survives data wipes as long as you keep the value.
 
@@ -88,16 +115,18 @@ an empty response.
 **Requesters must be heard once.** A telemetry request carries only a 1-byte
 sender hash, so the node answers only senders whose signed advert it has heard
 (like firmware contacts). Learned senders and their replay watermarks are kept in
-`$OPENHOP_PLUGIN_DATA/known_senders.json` (up to 1024; least-recently-heard
-evicted), so restarts and settings saves don't make your phone re-advertise.
+`<data_dir>/known_senders.json` (up to 1024; least-recently-heard evicted), so
+restarts don't make your phone re-advertise.
 
 ### `transport`
 
+A partial block is merged over these defaults.
+
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `"none"` | `"companion_raw"`: a real mesh node over the Repeater's Companion bridge. `"none"`: local demo that only logs telemetry. |
-| `companion_host` | `"127.0.0.1"` | Companion frame server host (`companion_raw`). |
-| `companion_port` | `5001` | Companion frame server port (`companion_raw`). |
+| `mode` | `"none"` | `"companion_raw"`: a real mesh node through a companion radio. `"none"`: local demo that only logs telemetry. |
+| `companion_host` | `""` | Companion's IP address or hostname; required for `companion_raw`. |
+| `companion_port` | `5000` | Companion's TCP port (stock firmware: `5000`). |
 
 ### `home_assistant`
 
@@ -111,8 +140,9 @@ A partial block is merged over these defaults.
 | `max_age_seconds` | `600` | A value older than this is no longer served. |
 | `timeout_seconds` | `10` | Per-request HTTP timeout. |
 
-The token is stored in plain text in `config.json`, and the Repeater's settings
-API can read it, so use a dedicated HA user whenever you can.
+The token is stored in plain text in the config file: keep it readable only by
+you (`chmod 600 config.yaml`), use a dedicated HA user whenever you can, or pass
+it as `HOME_ASSISTANT_TOKEN` instead.
 
 ### Items
 
@@ -204,20 +234,10 @@ that age limit.
 ```bash
 make venv        # .venv + editable install with dev deps
 make test        # unit tests
-make smoke       # decode the telemetry the node would emit (no hardware)
+make lint        # ruff
+make smoke       # decode the telemetry config.example.yaml would serve (no radio)
+make run         # run with ./config.yaml (CONFIG=path to override)
 make build       # build the wheel
-```
-
-## Local Repeater harness
-
-A one-command Dockerized Repeater (no radio hardware) to exercise
-install/enable/logs. See [`harness/README.md`](harness/README.md):
-
-```bash
-make up          # start Repeater + plugin manager on http://127.0.0.1:8000
-make install     # build + upload the wheel
-make enable
-make logs
 ```
 
 ## License

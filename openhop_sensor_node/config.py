@@ -1,29 +1,46 @@
-"""Plugin configuration loading.
+"""Configuration loading.
 
-Precedence: environment variables (uppercased key) override values in
-``$OPENHOP_PLUGIN_DATA/config.json``, which override built-in defaults. The
-plugin manager seeds ``config.json`` from the shipped ``config.default.json`` on
-install (see docs/plugins.md, "Plugin configuration"). A partial
-``home_assistant`` block is merged over its defaults; ``HOME_ASSISTANT_URL`` /
-``HOME_ASSISTANT_TOKEN`` override its url/token.
+Precedence: environment variables (uppercased key) override values in the YAML
+config file (``--config``, default ``config.yaml``), which override built-in
+defaults. Partial ``transport`` and ``home_assistant`` blocks are merged over
+their defaults; ``HOME_ASSISTANT_URL`` / ``HOME_ASSISTANT_TOKEN`` override the
+Home Assistant url/token.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .cayenne_lpp import LPP_TYPES
 from .home_assistant import HomeAssistantConfig, unit_error
 from .sensors import SOURCE_HOME_ASSISTANT, SOURCES, item_channel
 
+DEFAULT_CONFIG_PATH = "config.yaml"
+# Stock MeshCore companion firmware's TCP_PORT (examples/companion_radio/main.cpp).
+DEFAULT_COMPANION_PORT = 5000
+TRANSPORT_NONE = "none"
+TRANSPORT_COMPANION = "companion_raw"
+_TRANSPORT_ALIASES = {
+    "none": TRANSPORT_NONE,
+    "loopback": TRANSPORT_NONE,
+    "demo": TRANSPORT_NONE,
+    "companion_raw": TRANSPORT_COMPANION,
+    "companion": TRANSPORT_COMPANION,
+    "raw": TRANSPORT_COMPANION,
+}
+
 DEFAULTS: dict[str, Any] = {
     "node_name": "openhop-sensor",
+    # Where the generated sensor identity and learned senders are kept. Relative
+    # paths resolve against the config file's directory; unset = that directory.
+    "data_dir": None,
     # Optional fixed sensor identity (hex seed). Empty = generate + persist under
-    # $OPENHOP_PLUGIN_DATA/sensor_identity.hex.
+    # data_dir/sensor_identity.hex.
     "identity_key": "",
     # Optional node location (degrees): advertised, and sent as GPS on
     # telemetry channel 1. null (or 0, 0) = no location.
@@ -32,7 +49,11 @@ DEFAULTS: dict[str, Any] = {
     "telemetry_permissions": 7,
     "poll_interval_seconds": 10.0,
     "advert_interval_seconds": 3600.0,
-    "transport": {"mode": "none", "companion_host": "127.0.0.1", "companion_port": 5001},
+    "transport": {
+        "mode": TRANSPORT_NONE,
+        "companion_host": "",
+        "companion_port": DEFAULT_COMPANION_PORT,
+    },
     # Only used by items with "source": "home_assistant". token = HA long-lived
     # access token (HA profile -> Security).
     "home_assistant": {
@@ -54,6 +75,7 @@ class ConfigError(ValueError):
 @dataclass
 class Settings:
     node_name: str
+    data_dir: Path | None
     identity_key: str
     latitude: float | None
     longitude: float | None
@@ -75,24 +97,51 @@ class Settings:
         return self.latitude, self.longitude
 
     @classmethod
-    def load(cls, config: dict[str, Any] | None = None) -> Settings:
+    def from_file(cls, path: str | Path) -> Settings:
+        """Load from a YAML file; ``data_dir`` defaults to the file's directory."""
+        path = Path(path).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise ConfigError(f"config file not found: {path}") from exc
+        except OSError as exc:
+            raise ConfigError(f"could not read {path}: {exc}") from exc
+        try:
+            value = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ConfigError(f"{path} must contain a YAML mapping")
+        return cls.load(value, base_dir=path.resolve().parent)
+
+    @classmethod
+    def load(cls, config: dict[str, Any], *, base_dir: Path | None = None) -> Settings:
+        """Build settings from a parsed config mapping.
+
+        ``base_dir`` anchors a relative ``data_dir`` and is the default data
+        directory; with neither, nothing is persisted (fresh identity each run).
+        """
         raw = dict(DEFAULTS)
-        raw.update(_load_config_file() if config is None else config)
-        ha_raw = raw.get("home_assistant")
-        if not isinstance(ha_raw, dict):
-            raise ConfigError("home_assistant must be an object")
-        raw["home_assistant"] = {**DEFAULTS["home_assistant"], **ha_raw}
+        raw.update(config)
+        for block in ("transport", "home_assistant"):
+            value = raw.get(block)
+            if not isinstance(value, dict):
+                raise ConfigError(f"{block} must be a mapping")
+            raw[block] = {**DEFAULTS[block], **value}
         _apply_env_overrides(raw)
         try:
             settings = cls(
                 node_name=str(raw["node_name"]).strip() or DEFAULTS["node_name"],
+                data_dir=_resolve_data_dir(raw.get("data_dir"), base_dir),
                 identity_key=str(raw.get("identity_key", "") or "").strip(),
                 latitude=_optional_float(raw.get("latitude")),
                 longitude=_optional_float(raw.get("longitude")),
                 telemetry_permissions=int(raw["telemetry_permissions"]),
                 poll_interval_seconds=float(raw["poll_interval_seconds"]),
                 advert_interval_seconds=float(raw["advert_interval_seconds"]),
-                transport=dict(raw["transport"]),
+                transport=_parse_transport(raw["transport"]),
                 home_assistant=HomeAssistantConfig(
                     url=str(raw["home_assistant"]["url"] or "").strip(),
                     token=str(raw["home_assistant"]["token"] or "").strip(),
@@ -100,10 +149,12 @@ class Settings:
                     max_age_seconds=float(raw["home_assistant"]["max_age_seconds"]),
                     timeout_seconds=float(raw["home_assistant"]["timeout_seconds"]),
                 ),
-                items=list(raw["items"]),
+                items=list(raw["items"] or []),
                 log_level=str(raw["log_level"]).upper(),
             )
         except (TypeError, ValueError) as exc:
+            if isinstance(exc, ConfigError):
+                raise
             raise ConfigError(f"invalid configuration: {exc}") from exc
         _validate(settings)
         return settings
@@ -117,20 +168,37 @@ def _optional_float(value: Any) -> float | None:
     return float(value)
 
 
-def _load_config_file() -> dict[str, Any]:
-    data_dir = os.getenv("OPENHOP_PLUGIN_DATA", "").strip()
-    if not data_dir:
-        return {}
-    path = Path(data_dir) / "config.json"
-    if not path.is_file():
-        return {}
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"could not read {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ConfigError(f"{path} must contain a JSON object")
-    return value
+def _resolve_data_dir(value: Any, base_dir: Path | None) -> Path | None:
+    if value is None or str(value).strip() == "":
+        return base_dir
+    path = Path(str(value).strip()).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        path = base_dir / path
+    return path
+
+
+def _parse_transport(raw: dict[str, Any]) -> dict[str, Any]:
+    mode = str(raw["mode"] or TRANSPORT_NONE).strip().lower()
+    if mode not in _TRANSPORT_ALIASES:
+        raise ConfigError(
+            f"unknown transport.mode {mode!r}; use {TRANSPORT_NONE!r} (local demo) or "
+            f"{TRANSPORT_COMPANION!r} (sensor node via a MeshCore companion over TCP)"
+        )
+    mode = _TRANSPORT_ALIASES[mode]
+    host = str(raw["companion_host"] or "").strip()
+    port = raw["companion_port"]
+    if isinstance(port, bool):
+        raise ConfigError("transport.companion_port must be an integer")
+    port = int(port)
+    if mode == TRANSPORT_COMPANION:
+        if not host:
+            raise ConfigError(
+                "transport.companion_host is required for mode companion_raw "
+                "(the companion's IP address or hostname)"
+            )
+        if not 0 <= port <= 0xFFFF:
+            raise ConfigError("transport.companion_port must be 0..65535")
+    return {"mode": mode, "companion_host": host, "companion_port": port}
 
 
 def _apply_env_overrides(raw: dict[str, Any]) -> None:

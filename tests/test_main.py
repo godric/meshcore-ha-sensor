@@ -5,15 +5,11 @@ crash the service on its first loop iteration).
 """
 
 import asyncio
-import json
 import logging
 
-import pytest
-
 from openhop_sensor_node import cayenne_lpp, main
-from openhop_sensor_node.config import ConfigError, Settings
+from openhop_sensor_node.config import Settings
 from openhop_sensor_node.node import SensorNode
-from openhop_sensor_node.transport import LoopbackTransport
 
 DEMO_SETTINGS = {
     "node_name": "smoke",
@@ -26,13 +22,6 @@ DEMO_SETTINGS = {
     "items": [{"name": "temperature", "lpp_type": "temperature", "min": 20.0, "max": 20.0}],
     "log_level": "INFO",
 }
-
-
-def test_build_transport_modes():
-    assert isinstance(main._build_transport(Settings.load(DEMO_SETTINGS)), LoopbackTransport)
-    bad = dict(DEMO_SETTINGS, transport={"mode": "modem_tcp"})
-    with pytest.raises(ConfigError):
-        main._build_transport(Settings.load(bad))
 
 
 async def test_demo_loop_emits_decodable_payload(caplog):
@@ -56,16 +45,19 @@ async def test_demo_loop_emits_decodable_payload(caplog):
     assert any(d["type"] == "temperature" for d in decoded)
 
 
-def test_main_exits_2_on_bad_location(tmp_path, monkeypatch):
-    (tmp_path / "config.json").write_text(json.dumps({"latitude": 91.0, "longitude": 0.0}))
-    monkeypatch.setenv("OPENHOP_PLUGIN_DATA", str(tmp_path))
-    assert main.main() == 2  # ConfigError path
+def test_main_exits_2_on_bad_location(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("latitude: 91.0\nlongitude: 0.0\n")
+    assert main.main(["--config", str(path)]) == 2  # ConfigError path
 
 
-def test_main_exits_2_on_out_of_range_item(tmp_path, monkeypatch):
-    cfg = {
-        "items": [{"name": "h", "lpp_type": "relative_humidity", "min": 0, "max": 900}],
-    }
-    (tmp_path / "config.json").write_text(json.dumps(cfg))
-    monkeypatch.setenv("OPENHOP_PLUGIN_DATA", str(tmp_path))
-    assert main.main() == 2  # CayenneLPPError path (caught in main)
+def test_main_exits_2_on_out_of_range_item(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "items:\n  - {name: h, lpp_type: relative_humidity, min: 0, max: 900}\n"
+    )
+    assert main.main(["-c", str(path)]) == 2  # CayenneLPPError path (caught in main)
+
+
+def test_main_exits_2_on_missing_config(tmp_path):
+    assert main.main(["--config", str(tmp_path / "missing.yaml")]) == 2

@@ -8,7 +8,7 @@ Two transports ship:
 - ``LoopbackTransport`` — in-process, no crypto/RF; feeds a decrypted request
   plaintext straight to ``node.handle_request`` (tests + demo mode).
 - ``CompanionRawTransport`` (``mesh_transport.py``) — a real MeshCore SENSOR node
-  riding the Repeater's raw Companion bridge (AGENT.md §4, "B-raw").
+  riding a MeshCore companion's TCP frame interface.
 """
 
 from __future__ import annotations

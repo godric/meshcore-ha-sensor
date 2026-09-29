@@ -366,7 +366,7 @@ class HomeAssistantPoller:
                 pass
 
     def _report(self, key: str, problem: str) -> None:
-        """Log only on state changes so a down HA doesn't flood the plugin log."""
+        """Log only on state changes so a down HA doesn't flood the log."""
         previous = self._status.get(key)
         if problem == previous:
             return

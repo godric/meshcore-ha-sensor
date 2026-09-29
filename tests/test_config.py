@@ -1,11 +1,11 @@
 """Config loading precedence and validation."""
 
-import json
 from pathlib import Path
 
 import pytest
+import yaml
 
-from openhop_sensor_node.config import ConfigError, Settings
+from openhop_sensor_node.config import DEFAULTS, ConfigError, Settings
 
 
 def test_defaults_apply_when_empty():
@@ -13,17 +13,59 @@ def test_defaults_apply_when_empty():
     assert s.node_name == "openhop-sensor"
     assert s.telemetry_permissions == 7
     assert s.items == []
+    assert s.data_dir is None
 
 
 def test_config_file_and_env_precedence(tmp_path, monkeypatch):
-    cfg = {"node_name": "from-file", "latitude": 51.5, "longitude": -0.1, "items": []}
-    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    monkeypatch.setenv("OPENHOP_PLUGIN_DATA", str(tmp_path))
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "node_name: from-file\nlatitude: 51.5\nlongitude: -0.1\nitems: []\n", encoding="utf-8"
+    )
     monkeypatch.setenv("NODE_NAME", "from-env")  # env overrides file
     monkeypatch.setenv("LONGITUDE", "-0.2")
-    s = Settings.load()
+    s = Settings.from_file(path)
     assert s.node_name == "from-env"
     assert s.location == (51.5, -0.2)
+
+
+def test_data_dir_resolves_against_config_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path.parent)  # must not resolve against the cwd
+    path = tmp_path / "config.yaml"
+    path.write_text("", encoding="utf-8")  # empty file = all defaults
+    assert Settings.from_file(path).data_dir == tmp_path.resolve()
+    path.write_text("data_dir: state\n", encoding="utf-8")
+    assert Settings.from_file(path).data_dir == tmp_path.resolve() / "state"
+    path.write_text(f"data_dir: {tmp_path / 'abs'}\n", encoding="utf-8")
+    assert Settings.from_file(path).data_dir == tmp_path / "abs"
+
+
+@pytest.mark.parametrize("content", ["- a\n- b\n", "node_name: [unclosed\n"])
+def test_bad_config_file_rejected(tmp_path, content):
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        Settings.from_file(path)
+
+
+def test_missing_config_file_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="not found"):
+        Settings.from_file(tmp_path / "nope.yaml")
+
+
+def test_companion_transport_needs_host_and_merges_defaults():
+    with pytest.raises(ConfigError, match="companion_host"):
+        Settings.load({"transport": {"mode": "companion_raw"}})
+    s = Settings.load({"transport": {"mode": "companion", "companion_host": "10.0.0.5"}})
+    assert s.transport == {
+        "mode": "companion_raw",
+        "companion_host": "10.0.0.5",
+        "companion_port": 5000,
+    }
+
+
+def test_unknown_transport_mode_rejected():
+    with pytest.raises(ConfigError, match="transport.mode"):
+        Settings.load({"transport": {"mode": "modem_tcp"}})
 
 
 def test_invalid_poll_interval_rejected():
@@ -75,19 +117,14 @@ def test_identity_key_must_be_valid_hex_seed():
     assert len(Settings.load({"identity_key": "00" * 32}).identity_key) == 64
 
 
-def test_shipped_defaults_are_consistent():
-    # Manifest defaults, config.default.json, and DEFAULTS must not drift.
-    root = Path(__file__).resolve().parents[1]
-    manifest = json.loads((root / "openhop-plugin.json").read_text())["config"]["defaults"]
-    default_json = json.loads((root / "config.default.json").read_text())
-    assert manifest == default_json
-    from openhop_sensor_node.config import DEFAULTS
-
-    # Built-in transport/home_assistant blocks must match the shipped JSON exactly
-    # (item list may differ: DEFAULTS ships empty, config.default.json ships examples).
-    assert DEFAULTS["transport"] == default_json["transport"]
-    assert DEFAULTS["home_assistant"] == default_json["home_assistant"]
-    assert "modem_host" not in DEFAULTS["transport"]  # no stale keys
+def test_example_config_is_valid_and_matches_defaults():
+    # The shipped example documents the defaults; they must not drift.
+    path = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    s = Settings.from_file(path)
+    assert s.items
+    example = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert example["transport"] == DEFAULTS["transport"]
+    assert example["home_assistant"] == DEFAULTS["home_assistant"]
 
 
 HA_ITEM = {
