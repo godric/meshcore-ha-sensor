@@ -12,35 +12,42 @@ All MeshCore codec work (identity, packet parse/build, crypto, REQ->RESPONSE) is
 reused from ``openhop_core``; this module only bridges frames and wires the
 telemetry values in from :class:`SensorNode`.
 
-Learned senders (pubkey + replay watermark) persist in
-``<data_dir>/known_senders.json`` so a restart doesn't make requesters
-re-advertise before they are answered — firmware likewise keeps its
-contacts/ACL in flash.
+Requesters are known from the companion itself: its stored contacts are loaded
+on connect (``CMD_GET_CONTACTS``), and every signature-verified advert it hears
+afterwards is pushed to us (``PUSH_CODE_NEW_ADVERT``, even when the companion
+does not store it). Nothing about peers is persisted here; replay watermarks
+live in memory, like firmware sensors (``ClientACL`` does not save them).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import stat
 import struct
 import tempfile
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from openhop_core.companion.constants import (
     CMD_APP_START,
+    CMD_GET_CONTACTS,
     CMD_SEND_RAW_PACKET,
     ERR_CODE_UNSUPPORTED_CMD,
     FRAME_INBOUND_PREFIX,
     FRAME_OUTBOUND_PREFIX,
     MAX_PAYLOAD_SIZE,
+    PUB_KEY_SIZE,
+    PUSH_CODE_ADVERT,
+    PUSH_CODE_CONTACTS_FULL,
     PUSH_CODE_LOG_RX_DATA,
+    PUSH_CODE_NEW_ADVERT,
+    RESP_CODE_CONTACT,
+    RESP_CODE_CONTACTS_START,
     RESP_CODE_CURR_TIME,
+    RESP_CODE_END_OF_CONTACTS,
     RESP_CODE_ERR,
     RESP_CODE_OK,
     RESP_CODE_SELF_INFO,
@@ -53,13 +60,11 @@ from openhop_core.protocol.constants import (
     ADVERT_FLAG_HAS_LOCATION,
     ADVERT_FLAG_HAS_NAME,
     ADVERT_FLAG_IS_SENSOR,
-    PAYLOAD_TYPE_ADVERT,
     PAYLOAD_TYPE_REQ,
 )
 from openhop_core.protocol.identity import Identity, LocalIdentity
 from openhop_core.protocol.packet import Packet
 from openhop_core.protocol.packet_builder import PacketBuilder
-from openhop_core.protocol.utils import parse_advert_payload
 
 from .config import ConfigError
 from .transport import MeshTransport
@@ -70,13 +75,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 IDENTITY_FILE = "sensor_identity.hex"
-SENDERS_FILE = "known_senders.json"
-# Every verified advert on the mesh is learned (a REQ only carries a 1-byte
-# sender hash), so bound the table; least-recently-heard senders are evicted.
+# A REQ only carries a 1-byte sender hash, resolved against the peers the
+# companion told us about. Bounded; the least recently heard are forgotten.
 MAX_KNOWN_SENDERS = 1024
-# Refreshing last_seen on repeated adverts is batched to at most one write per
-# interval; new senders and answered REQs (watermark moves) are written at once.
-SENDERS_SAVE_INTERVAL = 60.0
 _BACKOFF = [1, 2, 4, 8, 15, 30]
 RX_QUEUE_MAX = 256  # bounded inbound OTA backlog
 
@@ -89,17 +90,16 @@ class SensorClient:
     """Minimal permissive client for ``ProtocolRequestHandler``.
 
     Carries a sender's Ed25519 pubkey so the handler can derive the ECDH shared
-    secret; floods replies (no known return path). Accepts any sender that has
-    been heard adverting.
+    secret; floods replies (no known return path). Accepts any sender the
+    companion knows.
     """
 
-    def __init__(self, pubkey: bytes, last_seen: int = 0, last_timestamp: int = 0) -> None:
+    def __init__(self, pubkey: bytes) -> None:
         self.id = Identity(pubkey)
         self.public_key = pubkey
         self.out_path = b""
         self.out_path_len = -1
-        self.last_timestamp = last_timestamp  # replay watermark (handler updates it)
-        self.last_seen = last_seen  # unix time of the last verified advert
+        self.last_timestamp = 0  # replay watermark (handler updates it)
 
     def is_guest(self) -> bool:
         # Base telemetry only unless the request's permission mask grants more;
@@ -133,14 +133,11 @@ class CompanionRawTransport(MeshTransport):
 
         self._local = self._load_or_create_identity()
         self.our_hash = self._local.get_public_key()[0]
-        # Persistent per-pubkey clients so the replay watermark survives across
-        # REQs; indexed by 1-byte hash (a list, since hashes can collide).
+        # Per-pubkey clients so the replay watermark survives across REQs, in
+        # least-recently-heard order; indexed by 1-byte hash (hashes can collide).
         self._clients: dict[bytes, SensorClient] = {}
         self._by_hash: dict[int, list[bytes]] = {}
-        self._senders_path = Path(data_dir) / SENDERS_FILE if data_dir else None
-        self._senders_dirty = False
-        self._senders_saved_at = 0.0  # monotonic
-        self._load_senders()
+        self._contacts_full_reported = False
 
         self._node: SensorNode | None = None
         self._handler: ProtocolRequestHandler | None = None
@@ -249,71 +246,47 @@ class CompanionRawTransport(MeshTransport):
     def public_key_hex(self) -> str:
         return self._local.get_public_key().hex()
 
-    # ------------------------------------------------------------------ senders
-    def _load_senders(self) -> None:
-        """Restore learned senders; a bad file is logged and ignored (recoverable:
-        senders are re-learned from their next advert), never fatal."""
-        path = self._senders_path
-        if path is None or not path.is_file():
-            return
-        try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            entries = doc["senders"]
-            if not isinstance(entries, list):
-                raise TypeError("'senders' is not a list")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("ignoring unreadable %s: %s", path, exc)
-            return
-        own = self._local.get_public_key()
-        loaded: list[SensorClient] = []
-        for entry in entries:
-            try:
-                pubkey = bytes.fromhex(entry["pubkey"])
-                last_seen = int(entry.get("last_seen", 0))
-                last_ts = int(entry.get("last_timestamp", 0))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-            if len(pubkey) != 32 or pubkey[0] in (0x00, 0xFF) or pubkey == own:
-                continue
-            if pubkey in self._clients:
-                continue
-            client = SensorClient(pubkey, last_seen, last_ts & 0xFFFFFFFF)
-            self._clients[pubkey] = client
-            loaded.append(client)
-        for client in sorted(loaded, key=lambda c: c.last_seen)[:-MAX_KNOWN_SENDERS]:
-            del self._clients[client.public_key]  # file over the cap: keep newest
-        for pubkey in self._clients:
+    # ------------------------------------------------------------------ peers
+    def _remember(self, pubkey: bytes) -> bool:
+        """Know ``pubkey`` as a possible requester (most recently heard).
+
+        Returns True if it was not known before.
+        """
+        if len(pubkey) != PUB_KEY_SIZE or pubkey[0] in (0x00, 0xFF):
+            return False
+        if pubkey == self._local.get_public_key():
+            return False  # our own advert, heard back by the companion
+        client = self._clients.pop(pubkey, None)
+        is_new = client is None
+        if is_new:
+            if len(self._clients) >= MAX_KNOWN_SENDERS:
+                self._forget(next(iter(self._clients)))
+            client = SensorClient(pubkey)
             self._by_hash.setdefault(pubkey[0], []).append(pubkey)
-        logger.info("restored %d known sender(s) from %s", len(self._clients), path)
+        self._clients[pubkey] = client
+        return is_new
 
-    def _save_senders(self, *, force: bool = False) -> None:
-        """Write the sender table if dirty; unforced writes are rate-limited."""
-        if self._senders_path is None or not self._senders_dirty:
-            return
-        if not force and time.monotonic() - self._senders_saved_at < SENDERS_SAVE_INTERVAL:
-            return
-        doc = {
-            "version": 1,
-            "senders": [
-                {"pubkey": pk.hex(), "last_seen": c.last_seen, "last_timestamp": c.last_timestamp}
-                for pk, c in self._clients.items()
-            ],
-        }
-        try:
-            self._atomic_write(self._senders_path, json.dumps(doc).encode("utf-8"))
-        except OSError as exc:
-            logger.warning("could not save %s: %s", self._senders_path, exc)
-            return
-        self._senders_dirty = False
-        self._senders_saved_at = time.monotonic()
-
-    def _evict_oldest_sender(self) -> None:
-        oldest = min(self._clients.values(), key=lambda c: c.last_seen).public_key
-        del self._clients[oldest]
-        bucket = self._by_hash[oldest[0]]
-        bucket.remove(oldest)
+    def _forget(self, pubkey: bytes) -> None:
+        del self._clients[pubkey]
+        bucket = self._by_hash[pubkey[0]]
+        bucket.remove(pubkey)
         if not bucket:
-            del self._by_hash[oldest[0]]
+            del self._by_hash[pubkey[0]]
+
+    def _on_push(self, code: int, payload: bytes) -> None:
+        """Handle a companion push other than raw RX (testable; no I/O)."""
+        if code in (PUSH_CODE_NEW_ADVERT, PUSH_CODE_ADVERT):
+            # Both start with the advertiser's pubkey; the firmware has verified
+            # the advert's signature before pushing either.
+            pubkey = bytes(payload[1 : 1 + PUB_KEY_SIZE])
+            if self._remember(pubkey):
+                logger.info("learned sender 0x%02X (%s…)", pubkey[0], pubkey.hex()[:12])
+        elif code == PUSH_CODE_CONTACTS_FULL and not self._contacts_full_reported:
+            self._contacts_full_reported = True
+            logger.warning(
+                "companion contact table is full: requesters it cannot store are only "
+                "known until this app restarts"
+            )
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self, node: SensorNode) -> None:
@@ -349,7 +322,6 @@ class CompanionRawTransport(MeshTransport):
                 await self._task
             self._task = None
         self._close_writer()
-        self._save_senders(force=True)  # flush batched last_seen refreshes
 
     # ------------------------------------------------------------------ handlers
     def _get_clients(self, src_hash: int) -> list[SensorClient]:
@@ -364,8 +336,8 @@ class CompanionRawTransport(MeshTransport):
     async def _handle_raw(self, raw: bytes) -> bytes | None:
         """Process one raw OTA packet; return raw RESPONSE bytes to inject, or None.
 
-        Testable core: no I/O. Learns pubkeys from ADVERTs and answers telemetry
-        REQs addressed to our hash.
+        Testable core: no I/O. Answers telemetry REQs addressed to our hash from
+        senders the companion knows.
         """
         pkt = Packet()
         try:
@@ -373,67 +345,14 @@ class CompanionRawTransport(MeshTransport):
                 return None
         except Exception:  # noqa: BLE001 - untrusted RF bytes; never crash the reader
             return None
-
-        ptype = pkt.get_payload_type()
-        if ptype == PAYLOAD_TYPE_ADVERT:
-            self._learn_advert(pkt)
+        if pkt.get_payload_type() != PAYLOAD_TYPE_REQ:
             return None
-        if ptype == PAYLOAD_TYPE_REQ and pkt.payload and pkt.payload[0] == self.our_hash:
-            if self._handler is None:
-                return None
-            result = await self._handler(pkt)
-            if result.authenticated and result.response is not None:
-                # The handler advanced this sender's replay watermark: persist it so
-                # a restart can't reopen a replay window.
-                self._senders_dirty = True
-                self._save_senders(force=True)
-                return bytes(result.response.write_to())
+        if not pkt.payload or pkt.payload[0] != self.our_hash or self._handler is None:
+            return None
+        result = await self._handler(pkt)
+        if result.authenticated and result.response is not None:
+            return bytes(result.response.write_to())
         return None
-
-    def _learn_advert(self, pkt: Packet) -> None:
-        try:
-            parsed = parse_advert_payload(pkt.get_payload())
-            pubkey = bytes.fromhex(parsed["pubkey"])
-        except Exception:  # noqa: BLE001 - untrusted advert payload
-            return
-        if len(pubkey) != 32 or pubkey[0] in (0x00, 0xFF):
-            return
-        if pubkey == self._local.get_public_key():
-            return  # our own re-flooded advert
-        now = int(time.time())
-        known = self._clients.get(pubkey)
-        if known is not None and now - known.last_seen < SENDERS_SAVE_INTERVAL:
-            return  # flood repeat of a just-seen advert; skip re-verifying
-        # Reject unsigned/spoofed adverts so an attacker cannot poison hash->client
-        # resolution (mirrors firmware AdvertHandler self-signed verification).
-        if not self._advert_signature_ok(parsed, pubkey):
-            logger.debug("dropping advert with bad signature (hash 0x%02X)", pubkey[0])
-            return
-        self._senders_dirty = True
-        if known is not None:
-            known.last_seen = now
-            self._save_senders()  # rate-limited; stop() flushes the rest
-            return
-        if len(self._clients) >= MAX_KNOWN_SENDERS:
-            self._evict_oldest_sender()
-        self._clients[pubkey] = SensorClient(pubkey, last_seen=now)
-        self._by_hash.setdefault(pubkey[0], []).append(pubkey)
-        self._save_senders(force=True)
-        logger.info("learned sender 0x%02X (%s…)", pubkey[0], pubkey.hex()[:12])
-
-    @staticmethod
-    def _advert_signature_ok(parsed: dict, pubkey: bytes) -> bool:
-        try:
-            appdata = parsed["appdata"]
-            if isinstance(appdata, str):
-                appdata = bytes.fromhex(appdata)
-            signature = parsed["signature"]
-            if isinstance(signature, str):
-                signature = bytes.fromhex(signature)
-            message = pubkey + struct.pack("<I", int(parsed["timestamp"])) + appdata
-            return bool(Identity(pubkey).verify(message, signature))
-        except Exception:  # noqa: BLE001 - malformed signature fields
-            return False
 
     def build_advert(self) -> bytes:
         """Serialize a SENSOR self-advert (testable; no I/O)."""
@@ -466,32 +385,67 @@ class CompanionRawTransport(MeshTransport):
 
         Serialized by ``_cmd_lock`` so the advert loop and reply injection never
         interleave frames on the socket; the reader task feeds ``_resp_queue``.
+        """
+        async with self._cmd_lock:
+            await self._send(payload)
+            return await self._await_response(label, expected, timeout)
+
+    async def _send(self, payload: bytes) -> None:
+        """Write one command frame (caller holds ``_cmd_lock``)."""
+        if self._writer is None:
+            raise ConnectionError("not connected")
+        self._writer.write(self._frame(payload))
+        await self._writer.drain()
+
+    async def _await_response(self, label: str, expected: set[int], timeout: float) -> bytes:
+        """Next response frame whose code is in ``expected`` (caller holds the lock).
+
         Unexpected frames (e.g. a late handshake reply) are skipped, bounded, so a
         stale frame is never mistaken for this command's result.
         """
+        unexpected = 0
+        while True:
+            try:
+                frame = await asyncio.wait_for(self._resp_queue.get(), timeout=timeout)
+            except TimeoutError:
+                # No request IDs: a late OK would poison the next command. Drop
+                # the connection so _run reconnects with a fresh queue.
+                self._close_writer()
+                raise
+            code = frame[0] if frame else -1
+            if code in expected:
+                logger.debug("cmd %s -> resp 0x%02X", label, code)
+                return frame
+            unexpected += 1
+            logger.warning("unexpected resp 0x%02X while awaiting %s", code, label)
+            if unexpected >= 4:
+                self._close_writer()
+                raise MeshProtocolError(f"{label}: response stream desynced")
+
+    async def _load_contacts(self, timeout: float = 10.0) -> int:
+        """Learn every contact the companion has stored; return how many.
+
+        ``CMD_GET_CONTACTS`` answers ``CONTACTS_START``, one ``CONTACT`` frame per
+        contact (pubkey at bytes 1..32), then ``END_OF_CONTACTS``.
+        """
+        label = "get_contacts"
+        count = 0
         async with self._cmd_lock:
-            if self._writer is None:
-                raise ConnectionError("not connected")
-            self._writer.write(self._frame(payload))
-            await self._writer.drain()
-            unexpected = 0
+            await self._send(bytes([CMD_GET_CONTACTS]))
+            start = await self._await_response(
+                label, {RESP_CODE_CONTACTS_START, RESP_CODE_ERR}, timeout
+            )
+            if start[0] == RESP_CODE_ERR:
+                err = start[1] if len(start) > 1 else -1
+                raise MeshProtocolError(f"{label} rejected: err={err}")
             while True:
-                try:
-                    frame = await asyncio.wait_for(self._resp_queue.get(), timeout=timeout)
-                except TimeoutError:
-                    # No request IDs: a late OK would poison the next command. Drop
-                    # the connection so _run reconnects with a fresh queue.
-                    self._close_writer()
-                    raise
-                code = frame[0] if frame else -1
-                if code in expected:
-                    logger.debug("cmd %s -> resp 0x%02X", label, code)
-                    return frame
-                unexpected += 1
-                logger.warning("unexpected resp 0x%02X while awaiting %s", code, label)
-                if unexpected >= 4:
-                    self._close_writer()
-                    raise MeshProtocolError(f"{label}: response stream desynced")
+                frame = await self._await_response(
+                    label, {RESP_CODE_CONTACT, RESP_CODE_END_OF_CONTACTS}, timeout
+                )
+                if frame[0] == RESP_CODE_END_OF_CONTACTS:
+                    return count
+                self._remember(bytes(frame[1 : 1 + PUB_KEY_SIZE]))
+                count += 1
 
     async def _inject_raw(self, raw: bytes) -> bool:
         """Inject a wire packet via CMD_SEND_RAW_PACKET; True only on RESP_CODE_OK."""
@@ -549,7 +503,6 @@ class CompanionRawTransport(MeshTransport):
         self._resp_queue = asyncio.Queue()
         self._rx_queue = asyncio.Queue(maxsize=RX_QUEUE_MAX)
         self._reader_task = asyncio.create_task(self._reader_loop(reader), name="mesh-reader")
-        self._rx_worker = asyncio.create_task(self._rx_worker_loop(), name="mesh-rx")
         advert_task: asyncio.Task | None = None
         stop_task: asyncio.Task | None = None
         try:
@@ -560,6 +513,11 @@ class CompanionRawTransport(MeshTransport):
                 expected={RESP_CODE_SELF_INFO},
             )
             logger.info("connected to companion %s:%s", self._host, self._port)
+            # Know the stored requesters before answering: REQs received meanwhile
+            # wait in the bounded RX queue.
+            count = await self._load_contacts()
+            logger.info("loaded %d contact(s) from the companion", count)
+            self._rx_worker = asyncio.create_task(self._rx_worker_loop(), name="mesh-rx")
             advert_task = asyncio.create_task(self._advert_loop(), name="mesh-advert")
             stop_task = asyncio.create_task(self._stop.wait())
             done, _ = await asyncio.wait(
@@ -600,14 +558,16 @@ class CompanionRawTransport(MeshTransport):
                         self._rx_queue.put_nowait(bytes(payload[3:]))  # strip code/snr/rssi
                     except asyncio.QueueFull:
                         logger.warning("RX backlog full; dropping OTA packet")
+                else:
+                    self._on_push(code, payload)
                 continue
             if code == RESP_CODE_CURR_TIME:
                 continue  # heartbeat, not a command response
             await self._resp_queue.put(payload)
 
     async def _rx_worker_loop(self) -> None:
-        # Single consumer: preserves ADVERT-before-REQ ordering and serializes the
-        # per-sender replay-watermark update (no concurrent read-modify-write).
+        # Single consumer: serializes the per-sender replay-watermark update (no
+        # concurrent read-modify-write).
         while True:
             raw = await self._rx_queue.get()
             try:

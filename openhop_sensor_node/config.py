@@ -36,7 +36,7 @@ _TRANSPORT_ALIASES = {
 
 DEFAULTS: dict[str, Any] = {
     "node_name": "openhop-sensor",
-    # Where the generated sensor identity and learned senders are kept. Relative
+    # Where the generated sensor identity is kept. Relative
     # paths resolve against the config file's directory; unset = that directory.
     "data_dir": None,
     # Optional fixed sensor identity (hex seed). Empty = generate + persist under

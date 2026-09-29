@@ -85,7 +85,7 @@ items:
 | Key | Default | Meaning |
 |---|---|---|
 | `node_name` | `"openhop-sensor"` | Name in the node's advert. |
-| `data_dir` | config file's directory | Where the generated identity and learned requesters are stored. Relative paths are relative to the config file. |
+| `data_dir` | config file's directory | Where the generated identity is stored. Relative paths are relative to the config file. |
 | `identity_key` | `""` | Node private-key seed, 64 hex chars. Empty = generate once (see below). |
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
@@ -112,11 +112,16 @@ firmware `addGPS`, altitude `0`) for requesters with the location bit. There is
 no battery reading: a virtual node has no battery, so a base-only request gets
 an empty response.
 
-**Requesters must be heard once.** A telemetry request carries only a 1-byte
-sender hash, so the node answers only senders whose signed advert it has heard
-(like firmware contacts). Learned senders and their replay watermarks are kept in
-`<data_dir>/known_senders.json` (up to 1024; least-recently-heard evicted), so
-restarts don't make your phone re-advertise.
+**Requesters must be known to the companion.** A telemetry request carries only
+a 1-byte sender hash, so the node answers only senders whose signed advert the
+companion has heard. On connect it loads the companion's stored contacts. After
+that, the companion reports every verified advert it hears, including ones it
+does not store (auto-add off for that node type, hop limit, or a full table).
+Senders learned that way are kept in memory only (up to 1024, least recently
+heard dropped). After a restart they must advertise again unless the companion
+stored them. The app logs a warning if the companion reports its contact table
+full. Replay watermarks are kept in memory, as MeshCore's own sensor firmware
+does.
 
 ### `transport`
 

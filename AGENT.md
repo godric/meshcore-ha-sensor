@@ -113,6 +113,21 @@ Re-clone: see `scripts/fetch-research.sh`.
     `TABLE_FULL` (`:1996`). Firmware without it answers `ERR_CODE_UNSUPPORTED_CMD`
     (1). `openhop_core` dates it to companion protocol ver 12 (v1.15/1.16 dev
     family, `constants.py:166`); present in v1.17.1.
+  - `CMD_GET_CONTACTS` (4) → `RESP_CODE_CONTACTS_START` (2, u32 count),
+    `RESP_CODE_CONTACT` (3) per contact, `RESP_CODE_END_OF_CONTACTS` (4)
+    (`:1191`, iterator `:2210`). Contact frame (`writeContactRespFrame :166`):
+    `[code][pubkey 32][type][flags][out_path_len][out_path 64][name 32]`
+    `[last_advert u32][lat i32][lon i32][lastmod u32]`.
+  - Advert pushes (`onDiscoveredContact :353`): `PUSH_CODE_NEW_ADVERT` (0x8A, full
+    contact frame) for a first-heard advertiser, `PUSH_CODE_ADVERT` (0x80,
+    pubkey only) for a known one. `BaseChatMesh::onAdvertRecv` (`:156-177`) pushes
+    NEW_ADVERT **even when it does not store the contact** (type not auto-added,
+    beyond `autoadd_max_hops`, or table full, plus `PUSH_CODE_CONTACTS_FULL`
+    0x90). Adverts reach `onAdvertRecv` only after `Mesh.cpp:280` verified the
+    signature, and only with a name (`:122`).
+  - Companion defaults (`NodePrefs.h`): `manual_add_contacts = 0` (auto-add
+    all), `autoadd_config = 0` (no overwrite-oldest), `MAX_CONTACTS` 100
+    (`MyMesh.h:59`; Heltec v3 WiFi build 350).
 - A companion's *high-level* telemetry commands (`CMD_SEND_TELEMETRY_REQ` = 39 →
   `PUSH_CODE_TELEMETRY_RESPONSE` = 0x8B) only **query others**; there is no
   command to *serve* your own telemetry, and SELF_INFO hard-codes
@@ -124,19 +139,28 @@ Re-clone: see `scripts/fetch-research.sh`.
 - A companion identifies as *Chat* and cannot serve telemetry (§3.4), so the
   companion itself cannot be the sensor.
 - Instead the app **holds its own sensor keypair** and uses the companion as a
-  raw radio: it watches 0x88 for ADVERTs (learn requester pubkeys) and REQs to its
-  1-byte hash, and injects its own SENSOR ADVERTs and encrypted RESPONSEs with
-  CMD 65. The companion firmware ignores packets for our hash (not its identity).
+  raw radio: it watches 0x88 for REQs to its 1-byte hash, and injects its own
+  SENSOR ADVERTs and encrypted RESPONSEs with CMD 65. The companion firmware
+  ignores packets for our hash (not its identity).
+- **Requesters come from the companion** (user decision 2026-09-29, option "A";
+  replaced our own advert parsing/verification + `known_senders.json`). On
+  connect: `CMD_GET_CONTACTS` before the RX worker starts (REQs wait in the RX
+  queue). Afterwards: NEW_ADVERT/ADVERT pushes (firmware-verified) add/refresh a
+  pubkey. One in-memory table, LRU by last heard, bounded 1024. Raw 0x88 adverts
+  are **ignored** (unverified). The companion's settings are never changed; a
+  full table is logged once (`PUSH_CODE_CONTACTS_FULL`). Consequence: peers the
+  companion did not store must re-advertise after an app restart.
+- **Replay watermarks are memory-only**, matching firmware: `ClientACL::save`
+  persists pubkey/permissions/sync_since/path/secret but not `last_timestamp`
+  (`src/helpers/ClientACL.cpp:66-72`). A replayed REQ can be answered once after
+  a restart.
 - Codec reused from `openhop_core`: `ProtocolRequestHandler` for REQ→RESPONSE,
   `PacketBuilder.create_advert`, `Identity`/`CryptoUtils`.
 - **Hardened:** command lock + response demux + OK/ERR confirmation +
   connection-invalidate on timeout/desync; single RX worker (bounded) so replay
-  watermark + ADVERT/REQ order can't race; advert signature verification; atomic
-  0600 identity persistence (refuses to rotate on a bad file); learned senders +
-  replay watermarks persisted to `known_senders.json` (bounded 1024, LRU by last
-  verified advert; new sender / answered REQ written at once, `last_seen`
-  refreshes batched ≤1/min; unreadable file ignored, not fatal). Verified by unit
-  + fake-TCP-server tests (`tests/test_mesh_transport.py`).
+  watermarks can't race; own pubkey never treated as a sender; atomic 0600
+  identity persistence (refuses to rotate on a bad file). Verified by unit +
+  fake-TCP-server tests (`tests/test_mesh_transport.py`).
 
 ### Companion constraints
 - **Single TCP client.** `SerialWifiInterface` evicts the previous client when a
@@ -244,10 +268,10 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 3. Expected logs: "connected to companion", "sent SENSOR advert". A
    "does not support CMD_SEND_RAW_PACKET" warning means the firmware is too old.
 4. On the querying node (phone MeshCore app via a *different* companion / second
-   node): it must **advertise once**. A REQ carries only the sender's 1-byte
-   hash, so the app resolves the sender only from a verified ADVERT it has heard.
-   Expect "learned sender 0x..". Learned senders survive restarts ("restored N
-   known sender(s)").
+   node): the companion must know it. Expect "loaded N contact(s) from the
+   companion" at connect; a node heard advertising afterwards logs "learned
+   sender 0x..". If neither, have it **advertise once** (a REQ carries only the
+   sender's 1-byte hash).
 5. The node should appear as type **Sensor** with the configured `node_name`.
    Request telemetry: expect "answered telemetry REQ (N-byte response)" and the
    CayenneLPP items decode to the configured values. Replaying the same request

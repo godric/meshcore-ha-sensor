@@ -5,8 +5,8 @@
 # Name in the node's advert.
 node_name: openhop-sensor
 
-# Where the generated identity (sensor_identity.hex) and learned requesters
-# (known_senders.json) are stored. Relative to this file; unset = this file's directory.
+# Where the generated identity (sensor_identity.hex) is stored.
+# Relative to this file; unset = this file's directory.
 # data_dir: data
 
 # Fixed private-key seed (64 hex chars) for a stable node address. Empty = generate once.

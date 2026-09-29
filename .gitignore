@@ -16,7 +16,6 @@ venv/
 # Local runtime: config (holds the HA token) and generated node state
 /config.yaml
 sensor_identity.hex
-known_senders.json
 
 # OS
 .DS_Store

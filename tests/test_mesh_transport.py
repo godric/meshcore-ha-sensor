@@ -1,9 +1,11 @@
 """Local verification of the companion mesh transport WITHOUT a radio.
 
-Drives the testable core (`_handle_raw`, `build_advert`) with real openhop_core
-packets: a simulated sender learns our node via an ADVERT, sends a GET_TELEMETRY
-REQ, and we assert the decrypted RESPONSE carries our CayenneLPP. Also covers
-replay rejection, advert shape, and identity persistence.
+Drives the testable core (`_on_push`, `_handle_raw`, `build_advert`) with real
+openhop_core packets: the companion tells us about a sender (stored contact or
+pushed advert), the sender sends a GET_TELEMETRY REQ, and we assert the
+decrypted RESPONSE carries our CayenneLPP. Also covers replay rejection, the
+bounded peer table, advert shape, identity persistence, and the frame loop
+against a fake companion.
 
 The on-air loop (real modem RF) is out of scope here — see AGENT.md §4.
 """
@@ -16,11 +18,17 @@ import time
 import pytest
 from openhop_core.companion.constants import (
     CMD_APP_START,
+    CMD_GET_CONTACTS,
     CMD_SEND_RAW_PACKET,
     FRAME_INBOUND_PREFIX,
     FRAME_OUTBOUND_PREFIX,
     MAX_PAYLOAD_SIZE,
+    PUSH_CODE_ADVERT,
     PUSH_CODE_LOG_RX_DATA,
+    PUSH_CODE_NEW_ADVERT,
+    RESP_CODE_CONTACT,
+    RESP_CODE_CONTACTS_START,
+    RESP_CODE_END_OF_CONTACTS,
     RESP_CODE_ERR,
     RESP_CODE_OK,
     RESP_CODE_SELF_INFO,
@@ -74,28 +82,42 @@ def _telemetry_req(sender: LocalIdentity, sensor_pub: bytes, ts: int, perm: int 
     return bytes(req.write_to())
 
 
-async def test_learns_sender_then_answers_telemetry(tmp_path):
+def _contact_frame(code: int, pubkey: bytes, name: str = "s") -> bytes:
+    """A firmware contact frame (``MyMesh::writeContactRespFrame`` layout)."""
+    return (
+        bytes([code])
+        + pubkey
+        + bytes([1, 0, 0xFF])  # type chat, flags, out_path_len
+        + bytes(64)  # out_path
+        + name.encode().ljust(32, b"\0")
+        + struct.pack("<IiiI", 0, 0, 0, 0)  # last_advert, lat, lon, lastmod
+    )
+
+
+def _heard(transport: CompanionRawTransport, sender: LocalIdentity) -> None:
+    """The companion pushes a verified advert from ``sender``."""
+    pubkey = sender.get_public_key()
+    transport._on_push(PUSH_CODE_NEW_ADVERT, _contact_frame(PUSH_CODE_NEW_ADVERT, pubkey))
+
+
+def _decrypt_response(raw: bytes, sensor_pub: bytes, sender: LocalIdentity) -> bytes:
+    rp = Packet()
+    rp.read_from(raw)
+    assert rp.get_payload_type() == PAYLOAD_TYPE_RESPONSE
+    shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
+    return CryptoUtils.mac_then_decrypt(shared[:16], shared, bytes(rp.payload[2:]))
+
+
+async def test_pushed_advert_then_answers_telemetry(tmp_path):
     transport = _make(tmp_path)
     sensor_pub = bytes.fromhex(transport.public_key_hex)
     sender = LocalIdentity()
+    _heard(transport, sender)
 
-    # 1. Learn the sender from its ADVERT.
-    adv = PacketBuilder.create_advert(
-        sender, "sender", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
-    )
-    assert await transport._handle_raw(bytes(adv.write_to())) is None
-    assert sender.get_public_key() in transport._clients
-
-    # 2. Answer a telemetry REQ; decrypt the RESPONSE and check the LPP.
     ts = int(time.time())
     resp_raw = await transport._handle_raw(_telemetry_req(sender, sensor_pub, ts))
     assert resp_raw is not None
-
-    rp = Packet()
-    rp.read_from(resp_raw)
-    assert rp.get_payload_type() == PAYLOAD_TYPE_RESPONSE
-    shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
-    plaintext = CryptoUtils.mac_then_decrypt(shared[:16], shared, bytes(rp.payload[2:]))
+    plaintext = _decrypt_response(resp_raw, sensor_pub, sender)
     assert struct.unpack("<I", plaintext[:4])[0] == ts  # reflected tag
     decoded = cayenne_lpp.decode(plaintext[4:])
     assert decoded[0]["type"] == "gps"
@@ -107,13 +129,9 @@ async def test_replay_is_rejected(tmp_path):
     transport = _make(tmp_path)
     sensor_pub = bytes.fromhex(transport.public_key_hex)
     sender = LocalIdentity()
-    adv = PacketBuilder.create_advert(
-        sender, "s", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
-    )
-    await transport._handle_raw(bytes(adv.write_to()))
+    _heard(transport, sender)
 
-    ts = int(time.time())
-    req = _telemetry_req(sender, sensor_pub, ts)
+    req = _telemetry_req(sender, sensor_pub, int(time.time()))
     assert await transport._handle_raw(req) is not None
     # Same timestamp replay: watermark must reject (persistent client), no response.
     assert await transport._handle_raw(req) is None
@@ -122,54 +140,40 @@ async def test_replay_is_rejected(tmp_path):
 async def test_unknown_sender_not_answered(tmp_path):
     transport = _make(tmp_path)
     sensor_pub = bytes.fromhex(transport.public_key_hex)
-    sender = LocalIdentity()  # never advertised
+    sender = LocalIdentity()  # never heard by the companion
     assert await transport._handle_raw(_telemetry_req(sender, sensor_pub, int(time.time()))) is None
 
 
-def _advert(sender: LocalIdentity) -> bytes:
+async def test_raw_advert_alone_does_not_make_sender_known(tmp_path):
+    # Only adverts the companion verified and pushed count; a raw advert frame
+    # (which could carry a forged signature) teaches nothing.
+    transport = _make(tmp_path)
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()
     adv = PacketBuilder.create_advert(
         sender, "s", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
     )
-    return bytes(adv.write_to())
+    await transport._handle_raw(bytes(adv.write_to()))
+    assert await transport._handle_raw(_telemetry_req(sender, sensor_pub, int(time.time()))) is None
 
 
-async def test_restart_keeps_senders_and_replay_watermark(tmp_path):
-    first = _make(tmp_path)
-    sensor_pub = bytes.fromhex(first.public_key_hex)
-    sender = LocalIdentity()
-    await first._handle_raw(_advert(sender))
-    ts = int(time.time())
-    req = _telemetry_req(sender, sensor_pub, ts)
-    assert await first._handle_raw(req) is not None
-
-    # Restart (same data dir); the sender does NOT re-advertise.
-    second = _make(tmp_path)
-    assert await second._handle_raw(req) is None  # captured REQ still a replay
-    assert await second._handle_raw(_telemetry_req(sender, sensor_pub, ts + 1)) is not None
-
-
-async def test_unreadable_senders_file_is_ignored_then_rewritten(tmp_path):
-    path = tmp_path / mesh_transport.SENDERS_FILE
-    path.write_text("{not json")
-    transport = _make(tmp_path)  # must not raise: senders are re-learnable
-    assert transport._clients == {}
-    sender = LocalIdentity()
-    await transport._handle_raw(_advert(sender))
-    restarted = _make(tmp_path)
-    assert sender.get_public_key() in restarted._clients
-
-
-async def test_sender_table_evicts_least_recently_heard(tmp_path, monkeypatch):
+def test_peer_table_forgets_least_recently_heard(tmp_path, monkeypatch):
     monkeypatch.setattr(mesh_transport, "MAX_KNOWN_SENDERS", 2)
     transport = _make(tmp_path)
     old, recent, new = LocalIdentity(), LocalIdentity(), LocalIdentity()
-    await transport._handle_raw(_advert(old))
-    await transport._handle_raw(_advert(recent))
-    transport._clients[old.get_public_key()].last_seen -= 3600  # heard an hour ago
-    await transport._handle_raw(_advert(new))
+    _heard(transport, old)
+    _heard(transport, recent)
+    # An existing contact advertised again: pubkey-only push.
+    transport._on_push(PUSH_CODE_ADVERT, bytes([PUSH_CODE_ADVERT]) + old.get_public_key())
+    _heard(transport, new)
+    assert set(transport._clients) == {old.get_public_key(), new.get_public_key()}
 
-    kept = set(_make(tmp_path)._clients)  # after restart, from disk
-    assert kept == {recent.get_public_key(), new.get_public_key()}
+
+def test_own_advert_is_not_a_sender(tmp_path):
+    transport = _make(tmp_path)
+    own = bytes.fromhex(transport.public_key_hex)
+    transport._on_push(PUSH_CODE_NEW_ADVERT, _contact_frame(PUSH_CODE_NEW_ADVERT, own))
+    assert own not in transport._clients
 
 
 def test_build_advert_is_sensor_type(tmp_path):
@@ -194,18 +198,6 @@ def test_identity_persists_across_instances(tmp_path):
     assert first == second
 
 
-async def test_forged_advert_rejected(tmp_path):
-    transport = _make(tmp_path)
-    sender = LocalIdentity()
-    adv = PacketBuilder.create_advert(
-        sender, "spoof", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
-    )
-    raw = bytearray(adv.write_to())
-    raw[-1] ^= 0xFF  # corrupt appdata -> self-signature no longer verifies
-    await transport._handle_raw(bytes(raw))
-    assert sender.get_public_key() not in transport._clients
-
-
 async def test_raw_transport_serves_and_stops():
     settings = Settings.load(
         {
@@ -222,12 +214,13 @@ async def test_raw_transport_serves_and_stops():
 
 
 class _FakeBridge:
-    """Minimal Companion frame server: SELF_INFO handshake, records CMD65 injects,
-    replies OK/ERR, and can push 0x88 raw-RX frames to the client."""
+    """Minimal companion frame server: SELF_INFO handshake, a stored contact list
+    for CMD_GET_CONTACTS, records CMD65 injects (OK/ERR), and pushes frames."""
 
-    def __init__(self, ok: bool = True) -> None:
+    def __init__(self, ok: bool = True, contacts: list[bytes] = ()) -> None:
         self.injected: list[bytes] = []
         self.ok = ok
+        self.contacts = list(contacts)  # stored contact pubkeys
         self._server = None
         self._writer = None
         self.port = 0
@@ -253,6 +246,13 @@ class _FakeBridge:
         code = payload[0]
         if code == CMD_APP_START:
             await self._reply(writer, bytes([RESP_CODE_SELF_INFO]) + b"\x00" * 20)
+        elif code == CMD_GET_CONTACTS:
+            await self._reply(
+                writer, bytes([RESP_CODE_CONTACTS_START]) + struct.pack("<I", len(self.contacts))
+            )
+            for pubkey in self.contacts:
+                await self._reply(writer, _contact_frame(RESP_CODE_CONTACT, pubkey))
+            await self._reply(writer, bytes([RESP_CODE_END_OF_CONTACTS]) + struct.pack("<I", 0))
         elif code == CMD_SEND_RAW_PACKET:
             self.injected.append(bytes(payload[2:]))
             reply = bytes([RESP_CODE_OK]) if self.ok else bytes([RESP_CODE_ERR, 3])
@@ -262,9 +262,11 @@ class _FakeBridge:
         writer.write(bytes([FRAME_OUTBOUND_PREFIX]) + struct.pack("<H", len(payload)) + payload)
         await writer.drain()
 
-    async def push_raw(self, raw: bytes, snr: int = 10, rssi: int = -50) -> None:
-        payload = bytes([PUSH_CODE_LOG_RX_DATA, snr & 0xFF, rssi & 0xFF]) + raw
+    async def push(self, payload: bytes) -> None:
         await self._reply(self._writer, payload)
+
+    async def push_raw(self, raw: bytes, snr: int = 10, rssi: int = -50) -> None:
+        await self.push(bytes([PUSH_CODE_LOG_RX_DATA, snr & 0xFF, rssi & 0xFF]) + raw)
 
     async def close(self) -> None:
         if self._server is not None:
@@ -283,8 +285,9 @@ async def _until(pred, timeout: float = 2.0) -> bool:
     return False
 
 
-async def test_frame_loop_handshake_advert_and_reply(tmp_path):
-    bridge = _FakeBridge()
+async def test_frame_loop_answers_stored_contacts_and_pushed_adverts(tmp_path):
+    stored, newcomer = LocalIdentity(), LocalIdentity()
+    bridge = _FakeBridge(contacts=[stored.get_public_key()])
     await bridge.start()
     transport = CompanionRawTransport(
         host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="sens",
@@ -296,30 +299,29 @@ async def test_frame_loop_handshake_advert_and_reply(tmp_path):
     )
     await node.start()
     try:
-        # Handshake completed + first SENSOR advert injected via CMD65.
+        # Handshake + contact sync completed, first SENSOR advert injected via CMD65.
         assert await _until(lambda: len(bridge.injected) >= 1)
         adv = Packet()
         adv.read_from(bridge.injected[0])
         assert adv.get_payload_type() == PAYLOAD_TYPE_ADVERT
 
-        # Learn a sender, then push a telemetry REQ; expect a RESPONSE inject.
+        # A contact the companion had stored before we connected: answered as is.
         sensor_pub = bytes.fromhex(transport.public_key_hex)
-        sender = LocalIdentity()
-        sadv = PacketBuilder.create_advert(
-            sender, "s", flags=ADVERT_FLAG_IS_CHAT_NODE | ADVERT_FLAG_HAS_NAME, route_type="flood"
-        )
-        await bridge.push_raw(bytes(sadv.write_to()))
         ts = int(time.time())
-        await bridge.push_raw(_telemetry_req(sender, sensor_pub, ts))
+        await bridge.push_raw(_telemetry_req(stored, sensor_pub, ts))
         assert await _until(lambda: len(bridge.injected) >= 2)
-
-        resp = Packet()
-        resp.read_from(bridge.injected[-1])
-        assert resp.get_payload_type() == PAYLOAD_TYPE_RESPONSE
-        shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
-        plaintext = CryptoUtils.mac_then_decrypt(shared[:16], shared, bytes(resp.payload[2:]))
+        plaintext = _decrypt_response(bridge.injected[-1], sensor_pub, stored)
         assert struct.unpack("<I", plaintext[:4])[0] == ts
         assert {d["type"] for d in cayenne_lpp.decode(plaintext[4:])} >= {"temperature"}
+
+        # A node first heard now: the companion pushes its verified advert.
+        await bridge.push(
+            _contact_frame(PUSH_CODE_NEW_ADVERT, newcomer.get_public_key(), name="new")
+        )
+        await bridge.push_raw(_telemetry_req(newcomer, sensor_pub, ts))
+        assert await _until(lambda: len(bridge.injected) >= 3)
+        plaintext = _decrypt_response(bridge.injected[-1], sensor_pub, newcomer)
+        assert struct.unpack("<I", plaintext[:4])[0] == ts
     finally:
         await node.stop()
         await bridge.close()
@@ -379,13 +381,6 @@ def test_identity_loose_permissions_tightened(tmp_path):
     transport = CompanionRawTransport(host="x", port=0, data_dir=str(tmp_path), node_name="s")
     assert stat.S_IMODE(key.stat().st_mode) == 0o600  # tightened on load
     assert transport.public_key_hex == expected.get_public_key().hex()  # loaded, not rotated
-
-
-async def test_self_advert_not_learned(tmp_path):
-    # A re-flooded copy of our own advert must not enter the client map.
-    transport = _make(tmp_path)
-    await transport._handle_raw(transport.build_advert())
-    assert bytes.fromhex(transport.public_key_hex) not in transport._clients
 
 
 def test_configured_identity_key_takes_precedence(tmp_path):
