@@ -7,4 +7,4 @@ Repeater's Companion bridge (verified on-air, see AGENT.md §7);
 ``transport.mode=none`` is a local demo that samples and logs telemetry.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.4.0"

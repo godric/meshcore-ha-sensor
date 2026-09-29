@@ -17,9 +17,8 @@ from openhop_sensor_node.transport import LoopbackTransport
 
 DEMO_SETTINGS = {
     "node_name": "smoke",
-    "latitude": 0.0,
-    "longitude": 0.0,
-    "battery_voltage": 4.1,
+    "latitude": 51.5074,
+    "longitude": -0.1278,
     "telemetry_permissions": 7,
     "poll_interval_seconds": 0.01,
     "advert_interval_seconds": 1.0,
@@ -53,19 +52,18 @@ async def test_demo_loop_emits_decodable_payload(caplog):
     assert payloads, "demo loop emitted no telemetry payload"
     hexpayload = payloads[0].split(": ", 1)[1]
     decoded = cayenne_lpp.decode(bytes.fromhex(hexpayload)[4:])
-    assert decoded[0]["type"] == "voltage"
+    assert decoded[0]["type"] == "gps"
     assert any(d["type"] == "temperature" for d in decoded)
 
 
-def test_main_exits_2_on_bad_battery(tmp_path, monkeypatch):
-    (tmp_path / "config.json").write_text(json.dumps({"battery_voltage": 99999.0, "items": []}))
+def test_main_exits_2_on_bad_location(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({"latitude": 91.0, "longitude": 0.0}))
     monkeypatch.setenv("OPENHOP_PLUGIN_DATA", str(tmp_path))
     assert main.main() == 2  # ConfigError path
 
 
 def test_main_exits_2_on_out_of_range_item(tmp_path, monkeypatch):
     cfg = {
-        "battery_voltage": 4.1,
         "items": [{"name": "h", "lpp_type": "relative_humidity", "min": 0, "max": 900}],
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))

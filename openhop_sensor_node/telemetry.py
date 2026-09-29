@@ -31,8 +31,10 @@ TELEM_PERM_BASE = 0x01
 TELEM_PERM_LOCATION = 0x02
 TELEM_PERM_ENVIRONMENT = 0x04
 
-# LPP channel of the node's own self-telemetry (battery voltage).
+# LPP channel of the node's own self-telemetry (its GPS location).
 TELEM_CHANNEL_SELF = 1
+
+Location = tuple[float, float]  # (latitude, longitude) in degrees
 
 
 class TelemetryError(ValueError):
@@ -73,21 +75,26 @@ def build_request(tag: int, perm_mask: int = 0xFF, reserved: bytes = b"\x00\x00\
 
 
 def build_telemetry_lpp(
-    battery_voltage: float,
+    location: Location | None,
     item_readings: list[tuple[int, str, float]],
     perm_mask: int,
 ) -> bytes:
     """Build the CayenneLPP telemetry body (no tag/timestamp prefix).
 
-    Mirrors firmware ordering: ``addVoltage`` on ``TELEM_CHANNEL_SELF`` (always
-    emitted as the base entry), then the configured environment items — included
-    only when the requester's permission mask grants ``TELEM_PERM_ENVIRONMENT``.
+    Mirrors firmware ordering (EnvironmentSensorManager.cpp:670-679): the node's
+    GPS on ``TELEM_CHANNEL_SELF`` when it has a ``location`` and the requester
+    holds ``TELEM_PERM_LOCATION`` (altitude 0: none is configured), then the
+    configured items when it holds ``TELEM_PERM_ENVIRONMENT``. Unlike firmware
+    there is no battery-voltage entry — a virtual node has no battery — so a
+    base-only request gets an empty body.
 
     This is what a MeshCore sensor returns as the RESPONSE body; the
     ``openhop_core`` request handler prepends the reflected 4-byte tag itself, so
     the raw mesh transport calls this directly.
     """
-    out = bytearray(cayenne_lpp.encode_item(TELEM_CHANNEL_SELF, "voltage", battery_voltage))
+    out = bytearray()
+    if location is not None and perm_mask & TELEM_PERM_LOCATION:
+        out.extend(cayenne_lpp.encode_gps(TELEM_CHANNEL_SELF, *location))
     if perm_mask & TELEM_PERM_ENVIRONMENT:
         out.extend(cayenne_lpp.encode(item_readings))
     return bytes(out)
@@ -95,7 +102,7 @@ def build_telemetry_lpp(
 
 def build_telemetry_response(
     tag: int,
-    battery_voltage: float,
+    location: Location | None,
     item_readings: list[tuple[int, str, float]],
     perm_mask: int,
 ) -> bytes:
@@ -105,5 +112,5 @@ def build_telemetry_response(
     :func:`build_telemetry_lpp` because the handler adds the tag.
     """
     return struct.pack("<I", tag & 0xFFFFFFFF) + build_telemetry_lpp(
-        battery_voltage, item_readings, perm_mask
+        location, item_readings, perm_mask
     )

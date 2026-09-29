@@ -32,32 +32,58 @@ MeshCore node, using the Repeater's Companion frame server as a raw radio bridge
 ## Configuration
 
 Config lives in `$OPENHOP_PLUGIN_DATA/config.json` (seeded from
-`config.default.json` on install). Example:
+`config.default.json` on install; edit it in the Repeater's plugin settings).
+Omitted keys take their defaults. It is checked at startup: an invalid config
+stops the plugin with an error in its log rather than serving bad telemetry.
+Example:
 
 ```json
 {
-  "node_name": "openhop-sensor",
-  "identity_key": "",
-  "battery_voltage": 4.1,
-  "telemetry_permissions": 7,
-  "poll_interval_seconds": 10.0,
-  "advert_interval_seconds": 3600.0,
-  "transport": {"mode": "companion_raw", "companion_host": "127.0.0.1", "companion_port": 5001},
+  "node_name": "balcony-weather",
+  "latitude": 51.5074,
+  "longitude": -0.1278,
+  "transport": {"mode": "companion_raw"},
   "home_assistant": {"url": "http://homeassistant.local:8123", "token": "<long-lived access token>"},
   "items": [
-    {"name": "outside", "lpp_type": "temperature", "source": "home_assistant", "entity_id": "sensor.outside_temperature"},
-    {"name": "lounge", "lpp_type": "temperature", "source": "home_assistant", "entity_id": "climate.lounge", "attribute": "current_temperature", "unit": "°C"},
-    {"name": "humidity", "lpp_type": "relative_humidity", "min": 35.0, "max": 65.0}
+    {"name": "outside", "source": "home_assistant", "entity_id": "sensor.outside_temperature"},
+    {"name": "wind speed", "source": "home_assistant", "entity_id": "sensor.ws90_wind_speed", "channel": 3},
+    {"name": "lounge", "lpp_type": "temperature", "channel": 4, "source": "home_assistant",
+     "entity_id": "climate.lounge", "attribute": "current_temperature", "unit": "°C"},
+    {"name": "demo", "lpp_type": "relative_humidity", "channel": 5, "min": 35.0, "max": 65.0}
   ]
 }
 ```
 
-**`identity_key`** — the sensor node's own private-key seed (hex, 64 chars). Leave
-empty to auto-generate once and persist it at `$OPENHOP_PLUGIN_DATA/sensor_identity.hex`.
+### Top-level keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `node_name` | `"openhop-sensor"` | Name in the node's advert. |
+| `identity_key` | `""` | Node private-key seed, 64 hex chars. Empty = generate once (see below). |
+| `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
+| `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
+| `advert_interval_seconds` | `3600` | How often the SENSOR advert is flooded. |
+| `poll_interval_seconds` | `10` | Demo mode only (`transport.mode: "none"`): how often telemetry is sampled and logged. |
+| `transport` | see below | How the node reaches the mesh. |
+| `home_assistant` | see below | HA connection; only needed if an item uses it. |
+| `items` | `[]` | The readings the node serves (see [Items](#items)). |
+| `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+
+Environment variables named after a key in upper case (`NODE_NAME`, `LATITUDE`,
+`LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`,
+`POLL_INTERVAL_SECONDS`, `LOG_LEVEL`) override `config.json`.
+
+**`identity_key`** — the sensor node's own private-key seed. Leave empty to
+auto-generate once and persist it at `$OPENHOP_PLUGIN_DATA/sensor_identity.hex`.
 Set it to a fixed seed to make the node's mesh address (its public key/hash)
 **stable and portable** — it then takes precedence over the on-disk file and
-survives data wipes as long as you keep the value. `advert_interval_seconds`
-controls how often the node floods its SENSOR advert (default hourly).
+survives data wipes as long as you keep the value.
+
+**`latitude` / `longitude`** — `0, 0` also counts as unset. When set, the SENSOR
+advert carries the location and telemetry channel `1` holds a GPS reading (like
+firmware `addGPS`, altitude `0`) for requesters with the location bit. There is
+no battery reading: a virtual node has no battery, so a base-only request gets
+an empty response.
 
 **Requesters must be heard once.** A telemetry request carries only a 1-byte
 sender hash, so the node answers only senders whose signed advert it has heard
@@ -65,36 +91,110 @@ sender hash, so the node answers only senders whose signed advert it has heard
 `$OPENHOP_PLUGIN_DATA/known_senders.json` (up to 1024; least-recently-heard
 evicted), so restarts and settings saves don't make your phone re-advertise.
 
-`lpp_type` accepts one of the six types openHop's telemetry encoder supports
-(`openhop_sensor_node/cayenne_lpp.py`): `temperature`, `relative_humidity`,
-`barometric_pressure`, `voltage`, `current`, `power`. Items are assigned
-telemetry channels `2..N` in order; channel `1` is the node's own battery
-voltage.
+### `transport`
 
-### Item sources
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"none"` | `"companion_raw"`: a real mesh node over the Repeater's Companion bridge. `"none"`: local demo that only logs telemetry. |
+| `companion_host` | `"127.0.0.1"` | Companion frame server host (`companion_raw`). |
+| `companion_port` | `5001` | Companion frame server port (`companion_raw`). |
 
-- **`"source": "random"`** (default) — uniform value in `[min, max]`.
-- **`"source": "home_assistant"`** — the numeric state of `entity_id`, or of
-  `attributes[attribute]` when `attribute` is set. Requires `home_assistant.url`
-  and `home_assistant.token` (HA profile → Security → *Long-lived access tokens*;
-  `HOME_ASSISTANT_URL` / `HOME_ASSISTANT_TOKEN` env vars override them). The token
-  is stored in plain text in `config.json`, and the Repeater's settings API can
-  read it, so use a dedicated HA user whenever you can.
+### `home_assistant`
+
+A partial block is merged over these defaults.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | `""` | e.g. `http://homeassistant.local:8123`. Env `HOME_ASSISTANT_URL` overrides. |
+| `token` | `""` | Long-lived access token (HA profile → Security). Env `HOME_ASSISTANT_TOKEN` overrides. |
+| `poll_interval_seconds` | `30` | How often every mapped entity is fetched. |
+| `max_age_seconds` | `600` | A value older than this is no longer served. |
+| `timeout_seconds` | `10` | Per-request HTTP timeout. |
+
+The token is stored in plain text in `config.json`, and the Repeater's settings
+API can read it, so use a dedicated HA user whenever you can.
+
+### Items
+
+Each item is one telemetry reading.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | no | Label for logs and error messages only; never sent (LPP has no names). Defaults to `entity_id`, then `lpp_type`. |
+| `source` | no | `"random"` (default) or `"home_assistant"`. |
+| `lpp_type` | random: yes; HA: no | What the reading is — see [LPP types](#lpp-types). HA items without it infer it from `device_class`. |
+| `channel` | no | LPP channel `2`–`255`, default `2` (see [Channels](#channels)). |
+| `min`, `max` | no | `random` only: uniform range, default `0`–`1`. Both ends must fit the type. |
+| `entity_id` | HA: yes | e.g. `sensor.outside_temperature`. |
+| `attribute` | no | HA only: read `attributes[attribute]` instead of the state. Needs an explicit `lpp_type`. |
+| `unit` | no | HA only: the unit the value is in, overriding the entity's `unit_of_measurement` (needed for attributes, which carry none). Must be one the type accepts. |
+
+### LPP types
+
+The CayenneLPP types MeshCore firmware encodes (`openhop_sensor_node/cayenne_lpp.py`,
+matching `LPPDataHelpers.h`). The type decides the unit the app displays; HA
+values are converted into it from any accepted unit.
+
+| `lpp_type` | ID | Wire unit / resolution | Range | HA units accepted (converted) |
+|---|---|---|---|---|
+| `temperature` | 0x67 | 0.1 °C | ±3276.7 | °C, °F, K |
+| `relative_humidity` | 0x68 | 0.5 % | 0–127.5 | % |
+| `barometric_pressure` | 0x73 | 0.1 hPa | 0–6553.5 | hPa, mbar, Pa, kPa, bar, cbar, mmHg, inHg, psi |
+| `voltage` | 0x74 | 0.01 V | 0–655.35 | V, mV, kV |
+| `current` | 0x75 | 0.001 A | ±32.767 | A, mA |
+| `power` | 0x80 | 1 W | 0–65535 | W, mW, kW, MW |
+| `luminosity` | 0x65 | 1 lx | 0–65535 | lx |
+| `percentage` | 0x78 | 1 % | 0–255 | % |
+| `concentration` | 0x7D | 1 ppm | 0–65535 | ppm, ppb |
+| `direction` | 0x84 | 1 ° | 0–65535 | ° |
+| `distance` | 0x82 | 0.001 m | 0–4,294,967.295 | m, mm, cm, km, in, ft, yd, mi |
+| `energy` | 0x83 | 0.001 kWh | 0–4,294,967.295 | kWh, Wh, MWh, MJ, GJ |
+| `frequency` | 0x76 | 1 Hz | 0–4,294,967,295 | Hz, kHz, MHz, GHz |
+| `altitude` | 0x79 | 1 m | ±32767 | m, km, ft |
+| `analog_input` | 0x02 | 0.01, no unit | ±327.67 | any (sent as-is) |
+| `generic_sensor` | 0x64 | whole numbers, no unit | 0–4,294,967,295 | any (sent as-is) |
+
+- Values are truncated to the resolution, not rounded (21.37 °C → 21.3).
+- A value outside the range isn't sent; that reading is left out of the response.
+- `gps` (0x88) is not an item type: it is the node's own location on channel 1.
+
+### Channels
+
+Channel `1` is the node's own GPS location. Like MeshCore firmware — which puts a
+BME280's temperature, humidity, pressure and altitude all on one channel — a
+channel bundles any number of readings, so a receiver shows them as one sensor.
+Readings of the **same type** may also share a channel (firmware never does
+this): LPP carries no names, so the receiver sees e.g. two `analog_input` values
+on ch2 distinguished only by their order, which follows the config. Whether your
+app shows both depends on the app; if it merges them, give one another `channel`.
+
+The response lists readings grouped by channel, in config order within a
+channel. Bundling saves no bytes: every reading carries its own 2-byte header.
+The whole response must fit 128 LPP bytes; a config that could exceed it is
+rejected at startup.
+
+### Home Assistant items
+
+`lpp_type` may be omitted: it is then taken from the entity's `device_class`
+(`illuminance` → `luminosity`, `wind_direction` → `direction`,
+`precipitation`/`distance` → `distance`, `humidity` → `relative_humidity`,
+`battery`/`moisture` → `percentage`, …; see `DEVICE_CLASS_LPP_TYPES`). An entity
+whose class has no LPP type (e.g. `wind_speed`, or no class at all like most
+UV-index sensors) is sent unitless, its number unconverted: `analog_input`, or
+`generic_sensor` when the value doesn't fit ±327.67. Set `lpp_type` explicitly to
+keep the type fixed.
 
 A background poller fetches every mapped entity each
-`home_assistant.poll_interval_seconds` (default 30) and caches it. Mesh queries
-are answered from that cache and never wait on HA. Values are converted to the
-CayenneLPP unit (°C, %, hPa, V, A, W) using the entity's `unit_of_measurement`,
-or the item's `unit` if set (needed for attributes, which carry no unit).
-Common HA units are supported (°F, K, Pa/kPa/inHg/mmHg/psi, mV, mA, kW, …).
+`home_assistant.poll_interval_seconds` and caches it. Mesh queries are answered
+from that cache and never wait on HA.
 
-An item is **left out of the telemetry response** (the other items keep their
-channels) when any of these hold:
+An item is **left out of the telemetry response** (the other readings are
+unaffected) when any of these hold:
 - it has not been fetched yet;
 - HA reports a non-numeric state such as `unavailable`;
-- its unit is unknown;
+- its unit is not convertible;
 - the value is outside the LPP type's range;
-- the last good value is older than `home_assistant.max_age_seconds` (default 600).
+- the last good value is older than `home_assistant.max_age_seconds`.
 
 If HA is unreachable, the node keeps serving the last good value until it hits
 that age limit.

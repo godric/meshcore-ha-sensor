@@ -65,9 +65,12 @@ Re-clone: see `scripts/fetch-research.sh`.
 - Telemetry permission bits (`SensorManager.h:6-10`,
   `protocol/constants.py:119-121`): `TELEM_PERM_BASE=0x01` (battery),
   `TELEM_PERM_LOCATION=0x02`, `TELEM_PERM_ENVIRONMENT=0x04`.
-- Telemetry channels: `TELEM_CHANNEL_SELF=1` (node's own battery). Firmware always
-  emits `addVoltage(channel 1, battery)` first, then per-sensor entries on
-  channels `2..N` (`EnvironmentSensorManager.cpp:246-670`).
+- Telemetry channels: `TELEM_CHANNEL_SELF=1`. Firmware always emits
+  `addVoltage(channel 1, battery)` first, `addGPS(channel 1, …)` with LOCATION,
+  then per-sensor entries on channels `2..N` (`EnvironmentSensorManager.cpp:246-679`).
+  **This plugin sends no battery entry** (a virtual node has none; base-only ⇒
+  empty body) and sends GPS on ch1 (0x88, `cayenne_lpp.encode_gps`, altitude 0)
+  only when `latitude`/`longitude` are set (null or 0/0 = unset).
 
 ### 3.3 CayenneLPP wire format
 - Library: electroniccats/CayenneLPP **1.6.1**. Per item: `[channel u8][type u8][value bytes]`.
@@ -82,8 +85,9 @@ Re-clone: see `scripts/fetch-research.sh`.
   **reject** out-of-range values instead of the firmware's silent low-byte wrap.
 - Payload budget: a telemetry RESPONSE (4-byte tag + LPP) must fit one MeshCore
   packet (`MAX_PACKET_PAYLOAD` minus header/MAC/padding, order of ~150–170 B).
-  `build_items` rejects a configured set whose battery + item entries exceed
-  `MAX_TELEMETRY_LPP_BYTES` (128, deliberate headroom).
+  `build_items` rejects a configured set whose self GPS entry (11 B, when a
+  location is set) + item entries exceed `MAX_TELEMETRY_LPP_BYTES` (128,
+  deliberate headroom).
 
 ### 3.4 Companion frame protocol (the NOMAD/phone model — NOT our path, see §4)
 - Frame: `prefix(1) | len(u16 LE) | payload`. `'<' 0x3C` = app→node,
@@ -178,12 +182,25 @@ dropped as replays (a lost first reply then yields nothing until a new request).
   so a background `HomeAssistantPoller` (started/stopped by `SensorNode`) refreshes
   a per-item cache every `home_assistant.poll_interval_seconds`; providers read it.
 - **Unavailable ⇒ omit the item** (other items keep their channels, like firmware
-  omitting an absent sensor): not yet fetched, non-numeric state, unknown unit,
-  out of LPP range, or older than `max_age_seconds`. Transport errors keep the last
-  good value until it ages out; an explicit `unavailable` drops it immediately.
-- Units are converted to the LPP unit (`UNIT_CONVERSIONS`); item `unit` overrides
-  the entity's `unit_of_measurement` (required for attributes). Log on state
-  change only, so a down HA doesn't flood the plugin log.
+  omitting an absent sensor): not yet fetched, non-numeric state, unconvertible
+  unit, out of LPP range, or older than `max_age_seconds`.
+  Transport errors keep the last good value until it ages out; an explicit
+  `unavailable` drops it immediately.
+- Units are converted to each type's LPP unit (`UNIT_CONVERSIONS`, one table per
+  type); `analog_input`/`generic_sensor` are unitless passthrough. Item `unit`
+  overrides the entity's `unit_of_measurement` (required for attributes).
+- `lpp_type` is optional for HA items: inferred per fetch from `device_class`
+  (`DEVICE_CLASS_LPP_TYPES`); unmapped/missing class → unitless fallback
+  (`fallback_lpp_type`: `analog_input`, else `generic_sensor` if out of ±327.67).
+  Providers return `(lpp_type, value)`, and the
+  payload budget counts inferred items at `MAX_ENTRY_SIZE`. Attribute items need
+  an explicit `lpp_type`. Log on state change only, so a down HA doesn't flood
+  the plugin log.
+- **Channels:** item `channel` (2..255, default 2) bundles readings like firmware
+  (one sensor → one channel, several types). Same-type readings on one channel
+  are allowed (user's call; firmware never emits them) and sent in config order —
+  unverified how the MeshCore app displays duplicates. Readings are emitted
+  grouped by channel.
 - Token lives in `config.json` (plugin settings API/UI is the only config channel
   the plugin manager offers; it passes no custom env). Admin Repeater tokens can
   read it — document: use a dedicated HA user.

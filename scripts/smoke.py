@@ -34,7 +34,7 @@ async def main() -> int:
     print(f"response plaintext: {response.hex()}")
     print("decoded telemetry:")
     for entry in cayenne_lpp.decode(response[4:]):
-        print(f"  ch{entry['channel']:<2} {entry['type']:<20} = {entry['value']:.3f}")
+        print(f"  ch{entry['channel']:<2} {entry['type']:<20} = {cayenne_lpp.format_value(entry)}")
     return 0
 
 

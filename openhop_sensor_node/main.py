@@ -42,8 +42,7 @@ def _build_transport(settings: Settings) -> MeshTransport:
             data_dir=os.getenv("OPENHOP_PLUGIN_DATA") or None,
             identity_key=settings.identity_key,
             node_name=settings.node_name,
-            latitude=settings.latitude,
-            longitude=settings.longitude,
+            location=settings.location,
             advert_interval_seconds=settings.advert_interval_seconds,
         )
     raise ConfigError(
@@ -70,7 +69,12 @@ async def _demo_loop(node: SensorNode, stop: asyncio.Event) -> None:
             decoded = cayenne_lpp.decode(response[4:])
             logger.info("telemetry payload: %s", response.hex())
             for entry in decoded:
-                logger.info("  ch%d %-20s = %.3f", entry["channel"], entry["type"], entry["value"])
+                logger.info(
+                    "  ch%d %-20s = %s",
+                    entry["channel"],
+                    entry["type"],
+                    cayenne_lpp.format_value(entry),
+                )
         try:
             await asyncio.wait_for(stop.wait(), timeout=node.settings.poll_interval_seconds)
         except asyncio.TimeoutError:

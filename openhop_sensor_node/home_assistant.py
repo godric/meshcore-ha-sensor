@@ -13,6 +13,10 @@ is older than ``max_age_seconds``, HA reports a non-numeric state
 (``unavailable``/``unknown``), its unit cannot be converted to the CayenneLPP
 unit, or it is outside the LPP type's encodable range. Transport errors (HA
 unreachable) keep serving the last good value until it ages out.
+
+Items without an ``lpp_type`` take it from the entity's ``device_class``
+(:data:`DEVICE_CLASS_LPP_TYPES`), re-resolved on every fetch; a class with no
+LPP type (or none at all) is sent unitless (:func:`fallback_lpp_type`).
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .cayenne_lpp import CayenneLPPError, encode_item
+from .cayenne_lpp import LPP_TYPES, CayenneLPPError, encode_item
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +45,7 @@ def _identity(v: float) -> float:
 
 
 # HA unit_of_measurement -> converter into the unit CayenneLPP encodes for that
-# type (°C, %RH, hPa, V, A, W). A missing unit is taken as already canonical.
+# type (see cayenne_lpp.LPP_TYPES). A missing unit is taken as already canonical.
 UNIT_CONVERSIONS: dict[str, dict[str, Callable[[float], float]]] = {
     "temperature": {
         "°C": _identity,
@@ -68,7 +72,86 @@ UNIT_CONVERSIONS: dict[str, dict[str, Callable[[float], float]]] = {
         "kW": lambda v: v * 1000.0,
         "MW": lambda v: v * 1_000_000.0,
     },
+    "luminosity": {"lx": _identity},
+    "percentage": {"%": _identity},
+    "concentration": {"ppm": _identity, "ppb": lambda v: v / 1000.0},
+    "direction": {"°": _identity},
+    "distance": {
+        "m": _identity,
+        "mm": lambda v: v / 1000.0,
+        "cm": lambda v: v / 100.0,
+        "km": lambda v: v * 1000.0,
+        "in": lambda v: v * 0.0254,
+        "ft": lambda v: v * 0.3048,
+        "yd": lambda v: v * 0.9144,
+        "mi": lambda v: v * 1609.344,
+    },
+    "energy": {
+        "kWh": _identity,
+        "Wh": lambda v: v / 1000.0,
+        "MWh": lambda v: v * 1000.0,
+        "MJ": lambda v: v / 3.6,
+        "GJ": lambda v: v * 1000.0 / 3.6,
+    },
+    "frequency": {
+        "Hz": _identity,
+        "kHz": lambda v: v * 1e3,
+        "MHz": lambda v: v * 1e6,
+        "GHz": lambda v: v * 1e9,
+    },
+    "altitude": {"m": _identity, "km": lambda v: v * 1000.0, "ft": lambda v: v * 0.3048},
 }
+
+# Unitless LPP types: any HA unit is accepted and the number is sent unconverted
+# (the receiver sees only the number — e.g. wind speed in the entity's km/h).
+PASSTHROUGH_TYPES = frozenset({"analog_input", "generic_sensor"})
+
+# HA sensor device_class -> lpp_type, for items that omit lpp_type. Classes
+# without a matching LPP type (wind_speed, uv index with no class, …) fall back
+# to a unitless type, see fallback_lpp_type.
+DEVICE_CLASS_LPP_TYPES: dict[str, str] = {
+    "temperature": "temperature",
+    "humidity": "relative_humidity",
+    "pressure": "barometric_pressure",
+    "atmospheric_pressure": "barometric_pressure",
+    "voltage": "voltage",
+    "current": "current",
+    "power": "power",
+    "illuminance": "luminosity",
+    "battery": "percentage",
+    "moisture": "percentage",
+    "carbon_dioxide": "concentration",
+    "carbon_monoxide": "concentration",
+    "volatile_organic_compounds_parts": "concentration",
+    "wind_direction": "direction",
+    "precipitation": "distance",
+    "distance": "distance",
+    "energy": "energy",
+    "frequency": "frequency",
+}
+
+
+def fallback_lpp_type(value: float) -> str:
+    """Unitless type for an entity whose ``device_class`` has no LPP type.
+
+    ``analog_input`` keeps 0.01 resolution but only spans ±327.67; larger
+    values go out as ``generic_sensor`` (unsigned integer, truncated).
+    """
+    try:
+        encode_item(1, "analog_input", value)
+    except CayenneLPPError:
+        return "generic_sensor"
+    return "analog_input"
+
+
+def unit_error(lpp_type: str, unit: str | None) -> str | None:
+    """Why ``unit`` can't be converted for ``lpp_type``, or None if it can."""
+    if not unit or lpp_type in PASSTHROUGH_TYPES:
+        return None
+    known = UNIT_CONVERSIONS[lpp_type]
+    if unit in known:
+        return None
+    return f"unit {unit!r} not convertible for {lpp_type} (known: {sorted(known)})"
 
 
 class HomeAssistantError(RuntimeError):
@@ -127,19 +210,27 @@ class HomeAssistantClient:
 
 def extract_value(
     state: dict[str, Any],
-    lpp_type: str,
+    lpp_type: str | None,
     attribute: str | None = None,
     unit: str | None = None,
-) -> float:
-    """Numeric value of ``state`` in ``lpp_type``'s CayenneLPP unit.
+) -> tuple[str, float]:
+    """``(lpp_type, value)`` of ``state``, value in the type's CayenneLPP unit.
 
     Reads ``state["state"]`` — or ``attributes[attribute]`` when given. The
     source unit is ``unit`` if configured, else the entity's
     ``unit_of_measurement`` (only for the main state; attributes carry none).
+    ``lpp_type=None`` infers the type from the entity's ``device_class``,
+    falling back to a unitless type (:func:`fallback_lpp_type`).
     """
     attributes = state.get("attributes")
     if not isinstance(attributes, dict):
         attributes = {}
+    if lpp_type is None:
+        device_class = attributes.get("device_class")
+        lpp_type = DEVICE_CLASS_LPP_TYPES.get(device_class) if device_class else None
+        fallback = lpp_type is None
+    else:
+        fallback = False
     if attribute:
         if attribute not in attributes:
             raise ValueUnavailable(f"attribute {attribute!r} missing")
@@ -157,22 +248,20 @@ def extract_value(
         raise ValueUnavailable(f"non-numeric value {raw!r}") from None
     if not math.isfinite(value):
         raise ValueUnavailable(f"non-finite value {raw!r}")
-
-    if source_unit:
-        convert = UNIT_CONVERSIONS[lpp_type].get(source_unit)
-        if convert is None:
-            raise ValueUnavailable(
-                f"unit {source_unit!r} not convertible for {lpp_type} "
-                f"(known: {sorted(UNIT_CONVERSIONS[lpp_type])})"
-            )
-        value = convert(value)
-    return value
+    if fallback:
+        lpp_type = fallback_lpp_type(value)
+    problem = unit_error(lpp_type, source_unit)
+    if problem:
+        raise ValueUnavailable(problem)
+    if source_unit and lpp_type not in PASSTHROUGH_TYPES:
+        value = UNIT_CONVERSIONS[lpp_type][source_unit](value)
+    return lpp_type, value
 
 
 @dataclass(frozen=True)
 class _Binding:
     name: str
-    lpp_type: str
+    lpp_type: str | None  # None = infer from device_class
     channel: int
     entity_id: str
     attribute: str | None
@@ -194,7 +283,8 @@ class HomeAssistantPoller:
         )
         self._clock = clock
         self._bindings: list[_Binding] = []
-        self._cache: dict[int, tuple[float, float]] = {}  # binding idx -> (value, fetched_at)
+        # binding idx -> (lpp_type, value, fetched_at)
+        self._cache: dict[int, tuple[str, float, float]] = {}
         self._status: dict[str, str] = {}  # log key -> last reported problem ("" = ok)
 
     @property
@@ -205,30 +295,30 @@ class HomeAssistantPoller:
         self,
         *,
         name: str,
-        lpp_type: str,
+        lpp_type: str | None,
         channel: int,
         entity_id: str,
         attribute: str | None = None,
         unit: str | None = None,
-    ) -> Callable[[], float | None]:
-        """Register an item; return its provider (cached value or ``None``)."""
-        if unit and unit not in UNIT_CONVERSIONS[lpp_type]:
-            raise ValueError(
-                f"item {name!r}: unit {unit!r} not convertible for {lpp_type} "
-                f"(known: {sorted(UNIT_CONVERSIONS[lpp_type])})"
-            )
+    ) -> Callable[[], tuple[str, float] | None]:
+        """Register an item; return its provider (cached reading or ``None``)."""
+        if lpp_type is not None and lpp_type not in LPP_TYPES:
+            raise ValueError(f"item {name!r}: unknown lpp_type {lpp_type!r}")
+        problem = unit_error(lpp_type, unit) if lpp_type else None
+        if problem:
+            raise ValueError(f"item {name!r}: {problem}")
         idx = len(self._bindings)
         self._bindings.append(_Binding(name, lpp_type, channel, entity_id, attribute, unit))
         return lambda: self._read(idx)
 
-    def _read(self, idx: int) -> float | None:
+    def _read(self, idx: int) -> tuple[str, float] | None:
         entry = self._cache.get(idx)
         if entry is None:
             return None
-        value, fetched_at = entry
+        lpp_type, value, fetched_at = entry
         if self._clock() - fetched_at > self.config.max_age_seconds:
             return None
-        return value
+        return lpp_type, value
 
     def fetch_all(self) -> dict[str, dict[str, Any] | HomeAssistantError]:
         """Blocking: fetch every bound entity once (each entity at most once)."""
@@ -254,13 +344,13 @@ class HomeAssistantPoller:
                 continue  # keep the last good value until it ages out
             key = f"{b.name} ({b.entity_id})"
             try:
-                value = extract_value(result, b.lpp_type, b.attribute, b.unit)
-                encode_item(b.channel, b.lpp_type, value)  # must be encodable
+                lpp_type, value = extract_value(result, b.lpp_type, b.attribute, b.unit)
+                encode_item(b.channel, lpp_type, value)  # must be encodable
             except (ValueUnavailable, CayenneLPPError) as exc:
                 self._cache.pop(idx, None)
                 self._report(key, f"unavailable: {exc}")
                 continue
-            self._cache[idx] = (value, now)
+            self._cache[idx] = (lpp_type, value, now)
             self._report(key, "")
 
     def poll_once(self) -> None:

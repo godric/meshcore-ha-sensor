@@ -16,13 +16,14 @@ def test_defaults_apply_when_empty():
 
 
 def test_config_file_and_env_precedence(tmp_path, monkeypatch):
-    cfg = {"node_name": "from-file", "battery_voltage": 3.9, "items": []}
+    cfg = {"node_name": "from-file", "latitude": 51.5, "longitude": -0.1, "items": []}
     (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     monkeypatch.setenv("OPENHOP_PLUGIN_DATA", str(tmp_path))
     monkeypatch.setenv("NODE_NAME", "from-env")  # env overrides file
+    monkeypatch.setenv("LONGITUDE", "-0.2")
     s = Settings.load()
     assert s.node_name == "from-env"
-    assert s.battery_voltage == pytest.approx(3.9)
+    assert s.location == (51.5, -0.2)
 
 
 def test_invalid_poll_interval_rejected():
@@ -35,11 +36,33 @@ def test_item_without_lpp_type_rejected():
         Settings.load({"items": [{"name": "bad"}]})
 
 
-def test_battery_voltage_out_of_range_rejected():
-    # voltage is u16 * 0.01 -> max 655.35 V; 99999 overflows and must be caught
-    # as a ConfigError (not deferred to the first telemetry sample).
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"latitude": 51.5},  # longitude missing
+        {"latitude": 51.5, "longitude": None},
+        {"latitude": 90.5, "longitude": 0.0},
+        {"latitude": 0.0, "longitude": -180.5},
+        {"latitude": True, "longitude": 0.0},
+        {"latitude": "north", "longitude": 0.0},
+    ],
+)
+def test_bad_location_rejected(bad):
     with pytest.raises(ConfigError):
-        Settings.load({"battery_voltage": 99999.0})
+        Settings.load(bad)
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ({}, None),  # shipped default: null
+        ({"latitude": 0.0, "longitude": 0.0}, None),  # legacy default, not Null Island
+        ({"latitude": 0.0, "longitude": 10.0}, (0.0, 10.0)),  # on the equator is real
+        ({"latitude": "51.5", "longitude": "-0.1"}, (51.5, -0.1)),
+    ],
+)
+def test_location(given, expected):
+    assert Settings.load(given).location == expected
 
 
 def test_identity_key_must_be_valid_hex_seed():
@@ -92,6 +115,9 @@ def test_home_assistant_items_need_url_and_token():
         {**HA_ITEM, "entity_id": "outside"},  # no domain
         {**HA_ITEM, "source": "mqtt"},
         {**HA_ITEM, "unit": "lx"},  # not convertible to °C
+        {**HA_ITEM, "lpp_type": "nope"},
+        {k: v for k, v in HA_ITEM.items() if k != "lpp_type"} | {"attribute": "temp"},
+        {**HA_ITEM, "channel": 1},  # reserved for self telemetry
     ],
 )
 def test_bad_home_assistant_item_rejected(bad):

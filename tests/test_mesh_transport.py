@@ -56,8 +56,8 @@ def _make(tmp_path):
         advert_interval_seconds=3600.0, response_delay_seconds=0.0,
     )
     settings = Settings.load(
-        {"battery_voltage": 4.1, "telemetry_permissions": 7, "transport": {"mode": "none"},
-         "items": ITEMS}
+        {"latitude": 51.5074, "longitude": -0.1278, "telemetry_permissions": 7,
+         "transport": {"mode": "none"}, "items": ITEMS}
     )
     node = SensorNode(settings, transport)
     transport._setup(node)
@@ -98,9 +98,9 @@ async def test_learns_sender_then_answers_telemetry(tmp_path):
     plaintext = CryptoUtils.mac_then_decrypt(shared[:16], shared, bytes(rp.payload[2:]))
     assert struct.unpack("<I", plaintext[:4])[0] == ts  # reflected tag
     decoded = cayenne_lpp.decode(plaintext[4:])
-    assert decoded[0]["type"] == "voltage"
-    assert decoded[0]["value"] == pytest.approx(4.1, abs=0.01)
-    assert {d["type"] for d in decoded} >= {"voltage", "temperature", "relative_humidity"}
+    assert decoded[0]["type"] == "gps"
+    assert decoded[0]["value"][:2] == pytest.approx((51.5074, -0.1278))
+    assert {d["type"] for d in decoded} >= {"gps", "temperature", "relative_humidity"}
 
 
 async def test_replay_is_rejected(tmp_path):
@@ -292,7 +292,7 @@ async def test_frame_loop_handshake_advert_and_reply(tmp_path):
         advert_interval_seconds=3600.0, response_delay_seconds=0.0,
     )
     node = SensorNode(
-        Settings.load({"battery_voltage": 4.1, "telemetry_permissions": 7, "items": ITEMS}),
+        Settings.load({"telemetry_permissions": 7, "items": ITEMS}),
         transport,
     )
     await node.start()
@@ -320,7 +320,7 @@ async def test_frame_loop_handshake_advert_and_reply(tmp_path):
         shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
         plaintext = CryptoUtils.mac_then_decrypt(shared[:16], shared, bytes(resp.payload[2:]))
         assert struct.unpack("<I", plaintext[:4])[0] == ts
-        assert {d["type"] for d in cayenne_lpp.decode(plaintext[4:])} >= {"voltage", "temperature"}
+        assert {d["type"] for d in cayenne_lpp.decode(plaintext[4:])} >= {"temperature"}
     finally:
         await node.stop()
         await bridge.close()

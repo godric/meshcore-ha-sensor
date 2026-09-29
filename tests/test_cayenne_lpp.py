@@ -70,3 +70,19 @@ def test_unknown_type_raises():
 def test_decode_stops_on_zero_padding():
     buf = lpp.encode([(1, "voltage", 4.1)]) + b"\x00\x00\x00"
     assert len(lpp.decode(buf)) == 1
+
+
+def test_gps_matches_firmware_write_gps():
+    # int32_t(float(lat) * 10000) etc., low 24 bits big-endian (LPPDataHelpers.h:199-216):
+    # 51.5074 -> 515074 = 0x07DC02; -0.1278 -> -1278 = 0xFFFB02; alt 0.
+    buf = lpp.encode_gps(1, 51.5074, -0.1278)
+    assert buf == bytes.fromhex("018807dc02fffb02000000")
+    (entry,) = lpp.decode(buf + lpp.encode_item(2, "temperature", 21.3))[:1]
+    assert entry["type"] == "gps"
+    assert entry["value"] == pytest.approx((51.5074, -0.1278, 0.0))
+    assert lpp.format_value(entry) == "51.5074, -0.1278, 0.00 m"
+
+
+def test_gps_beyond_24_bits_raises():
+    with pytest.raises(lpp.CayenneLPPError):
+        lpp.encode_gps(1, 0.0, 0.0, altitude=90_000.0)  # 9,000,000 > 2**23 - 1

@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import logging
 
-from . import sensors, telemetry
+from . import cayenne_lpp, sensors, telemetry
 from .config import Settings
 from .home_assistant import HomeAssistantPoller
 from .sensors import SensorItem
@@ -36,7 +36,10 @@ class SensorNode:
         if uses_ha and ha_poller is None:
             ha_poller = HomeAssistantPoller(settings.home_assistant)
         self.ha_poller = ha_poller if uses_ha else None
-        self.items: list[SensorItem] = sensors.build_items(settings.items, self.ha_poller)
+        self_bytes = cayenne_lpp.GPS_ENTRY_SIZE if settings.location else 0
+        self.items: list[SensorItem] = sensors.build_items(
+            settings.items, self.ha_poller, reserved_bytes=self_bytes
+        )
         self._ha_stop = asyncio.Event()
         self._ha_task: asyncio.Task[None] | None = None
 
@@ -52,7 +55,7 @@ class SensorNode:
         """
         allowed = perm_mask & self.settings.telemetry_permissions
         readings = self.sample()
-        body = telemetry.build_telemetry_lpp(self.settings.battery_voltage, readings, allowed)
+        body = telemetry.build_telemetry_lpp(self.settings.location, readings, allowed)
         logger.info(
             "GET_TELEMETRY_DATA perm=0x%02X -> %d LPP bytes (%d/%d items)",
             allowed,
@@ -79,7 +82,7 @@ class SensorNode:
         readings = self.sample()
         response = telemetry.build_telemetry_response(
             tag=req.tag,
-            battery_voltage=self.settings.battery_voltage,
+            location=self.settings.location,
             item_readings=readings,
             perm_mask=perm_mask,
         )

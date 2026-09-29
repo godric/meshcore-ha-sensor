@@ -96,8 +96,8 @@ def test_state_is_fetched_with_token_and_converted_to_lpp_unit(ha):
     )
     assert temp() is None  # nothing fetched yet
     poller.poll_once()
-    assert temp() == pytest.approx(20.0)
-    assert pres() == pytest.approx(1013.2, abs=0.1)
+    assert temp() == ("temperature", pytest.approx(20.0))
+    assert pres() == ("barometric_pressure", pytest.approx(1013.2, abs=0.1))
 
 
 def test_wrong_token_serves_nothing(ha):
@@ -118,7 +118,7 @@ def test_fetch_failure_keeps_last_value_until_max_age(ha):
     ha.status = 500  # HA down / erroring
     clock.now += 30
     poller.poll_once()
-    assert temp() == pytest.approx(21.5)  # still fresh enough
+    assert temp() == ("temperature", pytest.approx(21.5))  # still fresh enough
 
     clock.now += 31  # 61 s since the last good fetch
     assert temp() is None
@@ -162,7 +162,72 @@ def test_attribute_with_configured_unit(ha):
         unit="°F",
     )
     poller.poll_once()
-    assert read() == pytest.approx(21.5)
+    assert read() == ("temperature", pytest.approx(21.5))
+
+
+@pytest.mark.parametrize(
+    ("lpp_type", "state", "unit", "expected"),
+    [
+        ("luminosity", "1234", "lx", 1234.0),
+        ("direction", "270", "°", 270.0),
+        ("distance", "150", "cm", 1.5),
+        ("distance", "12", "in", 0.3048),
+        ("distance", "2", "mi", 3218.688),
+        ("analog_input", "12.5", "km/h", 12.5),  # unitless: passed through unconverted
+        ("generic_sensor", "42", "anything", 42.0),
+    ],
+)
+def test_unit_conversion_per_type(ha, lpp_type, state, unit, expected):
+    ha.set("sensor.x", state, unit=unit)
+    poller = _poller(ha)
+    read = poller.bind(name="x", lpp_type=lpp_type, channel=2, entity_id="sensor.x")
+    poller.poll_once()
+    assert read() == (lpp_type, pytest.approx(expected))
+
+
+@pytest.mark.parametrize(
+    ("device_class", "state", "unit", "expected"),
+    [
+        ("illuminance", "300", "lx", ("luminosity", 300.0)),
+        ("wind_direction", "90", "°", ("direction", 90.0)),
+        ("precipitation", "25.4", "mm", ("distance", 0.0254)),
+        ("humidity", "55", "%", ("relative_humidity", 55.0)),
+        ("temperature", "293.15", "K", ("temperature", 20.0)),
+    ],
+)
+def test_lpp_type_inferred_from_device_class(ha, device_class, state, unit, expected):
+    ha.set("sensor.x", state, unit=unit, device_class=device_class)
+    poller = _poller(ha)
+    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
+    poller.poll_once()
+    assert read() == (expected[0], pytest.approx(expected[1]))
+
+
+@pytest.mark.parametrize(
+    ("device_class", "state", "unit", "expected"),
+    [
+        ("wind_speed", "12.34", "km/h", ("analog_input", 12.34)),  # sent unconverted
+        (None, "3.2", "UV index", ("analog_input", 3.2)),
+        ("irradiance", "812.6", "W/m²", ("generic_sensor", 812.6)),  # beyond ±327.67
+    ],
+)
+def test_uninferable_device_class_falls_back_to_unitless_type(
+    ha, device_class, state, unit, expected
+):
+    attrs = {"device_class": device_class} if device_class else {}
+    ha.set("sensor.x", state, unit=unit, **attrs)
+    poller = _poller(ha)
+    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
+    poller.poll_once()
+    assert read() == (expected[0], pytest.approx(expected[1]))
+
+
+def test_fallback_out_of_every_unitless_range_is_unavailable(ha):
+    ha.set("sensor.x", "-500", unit="dB")  # below analog_input, and generic is unsigned
+    poller = _poller(ha)
+    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
+    poller.poll_once()
+    assert read() is None
 
 
 async def test_node_serves_ha_values_and_omits_missing_items(ha):
@@ -180,10 +245,11 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
                 {
                     "name": "missing",
                     "lpp_type": "relative_humidity",
+                    "channel": 3,
                     "source": "home_assistant",
                     "entity_id": "sensor.nope",
                 },
-                {"name": "rand", "lpp_type": "voltage", "min": 3.0, "max": 3.0},
+                {"name": "rand", "lpp_type": "voltage", "channel": 4, "min": 3.0, "max": 3.0},
             ],
         }
     )
@@ -198,10 +264,46 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
     finally:
         await node.stop()
 
-    # ch1 self battery, ch2 HA value; ch3 (404 entity) omitted; ch4 keeps its channel.
+    # No location configured -> no ch1; ch3 (404 entity) omitted; ch4 keeps its channel.
     assert [(d["channel"], d["type"]) for d in decoded] == [
-        (1, "voltage"),
         (2, "temperature"),
         (4, "voltage"),
     ]
-    assert decoded[1]["value"] == pytest.approx(19.3, abs=0.1)
+    assert decoded[0]["value"] == pytest.approx(19.3, abs=0.1)
+
+
+async def test_node_serves_device_class_inferred_items(ha):
+    ha.set("sensor.lux", "812", unit="lx", device_class="illuminance")
+    ha.set("sensor.rain", "3", unit="mm", device_class="precipitation")
+    ha.set("sensor.wind", "12.4", unit="km/h", device_class="wind_speed")
+    ha.set("sensor.uv", "3.1", unit="UV index")
+    settings = Settings.load(
+        {
+            "home_assistant": {"url": ha.url, "token": TOKEN, "poll_interval_seconds": 0.01},
+            "items": [
+                {"name": "lux", "source": "home_assistant", "entity_id": "sensor.lux"},
+                {"name": "rain", "source": "home_assistant", "entity_id": "sensor.rain"},
+                # No LPP type: both fall back to analog_input, both sent on ch2.
+                {"name": "wind", "source": "home_assistant", "entity_id": "sensor.wind"},
+                {"name": "uv", "source": "home_assistant", "entity_id": "sensor.uv"},
+            ],
+        }
+    )
+    node = SensorNode(settings, LoopbackTransport())
+    await node.start()
+    try:
+        for _ in range(200):
+            decoded = lpp.decode(node.telemetry_lpp(0x07))
+            if len(decoded) == 4:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await node.stop()
+
+    # All inferred/fallback readings bundled on the default ch2, in config order.
+    assert [(d["channel"], d["type"], d["value"]) for d in decoded] == [
+        (2, "luminosity", 812),
+        (2, "distance", pytest.approx(0.003)),
+        (2, "analog_input", pytest.approx(12.4)),
+        (2, "analog_input", pytest.approx(3.1)),
+    ]

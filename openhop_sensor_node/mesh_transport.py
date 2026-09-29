@@ -119,8 +119,7 @@ class CompanionRawTransport(MeshTransport):
         data_dir: str | None,
         identity_key: str = "",
         node_name: str,
-        latitude: float = 0.0,
-        longitude: float = 0.0,
+        location: tuple[float, float] | None = None,
         advert_interval_seconds: float = 3600.0,
         response_delay_seconds: float = 0.5,
         priority: int = 0,
@@ -130,8 +129,7 @@ class CompanionRawTransport(MeshTransport):
         self._data_dir = data_dir
         self._identity_key = (identity_key or "").strip()
         self._node_name = node_name
-        self._latitude = latitude
-        self._longitude = longitude
+        self._location = location
         self._advert_interval = advert_interval_seconds
         self._response_delay = response_delay_seconds
         self._priority = priority
@@ -443,13 +441,14 @@ class CompanionRawTransport(MeshTransport):
     def build_advert(self) -> bytes:
         """Serialize a SENSOR self-advert (testable; no I/O)."""
         flags = ADVERT_FLAG_IS_SENSOR | ADVERT_FLAG_HAS_NAME
-        if self._latitude or self._longitude:
+        latitude, longitude = self._location or (0.0, 0.0)
+        if self._location is not None:
             flags |= ADVERT_FLAG_HAS_LOCATION
         adv = PacketBuilder.create_advert(
             self._local,
             self._node_name,
-            self._latitude,
-            self._longitude,
+            latitude,
+            longitude,
             flags=flags,
             route_type="flood",
         )
