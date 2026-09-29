@@ -65,10 +65,9 @@ def _make(tmp_path):
     )
     settings = Settings.load(
         {"latitude": 51.5074, "longitude": -0.1278, "telemetry_permissions": 7,
-         "transport": {"mode": "none"}, "items": ITEMS}
+         "companion": {"host": "127.0.0.1"}, "items": ITEMS}
     )
-    node = SensorNode(settings, transport)
-    transport._setup(node)
+    transport._setup(SensorNode(settings))
     return transport
 
 
@@ -198,19 +197,18 @@ def test_identity_persists_across_instances(tmp_path):
     assert first == second
 
 
-async def test_raw_transport_serves_and_stops():
+async def test_transport_stops_cleanly_while_companion_unreachable(tmp_path):
     settings = Settings.load(
         {
-            "transport": {"mode": "companion_raw", "companion_host": "127.0.0.1", "companion_port": 0},
+            "companion": {"host": "127.0.0.1", "port": 1},  # nothing listens there
+            "data_dir": str(tmp_path),
             "items": ITEMS,
         }
     )
     transport = main._build_transport(settings)
-    assert isinstance(transport, CompanionRawTransport)  # not the loopback demo path
-    node = SensorNode(settings, transport)
-    await node.start()
+    await transport.start(SensorNode(settings))
     await asyncio.sleep(0.05)  # let _run attempt (and fail) to connect
-    await node.stop()  # must tear down cleanly
+    await transport.stop()  # must tear down cleanly
 
 
 class _FakeBridge:
@@ -293,11 +291,13 @@ async def test_frame_loop_answers_stored_contacts_and_pushed_adverts(tmp_path):
         host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="sens",
         advert_interval_seconds=3600.0, response_delay_seconds=0.0,
     )
-    node = SensorNode(
-        Settings.load({"telemetry_permissions": 7, "items": ITEMS}),
-        transport,
+    await transport.start(
+        SensorNode(
+            Settings.load(
+                {"telemetry_permissions": 7, "companion": {"host": "127.0.0.1"}, "items": ITEMS}
+            )
+        )
     )
-    await node.start()
     try:
         # Handshake + contact sync completed, first SENSOR advert injected via CMD65.
         assert await _until(lambda: len(bridge.injected) >= 1)
@@ -323,7 +323,7 @@ async def test_frame_loop_answers_stored_contacts_and_pushed_adverts(tmp_path):
         plaintext = _decrypt_response(bridge.injected[-1], sensor_pub, newcomer)
         assert struct.unpack("<I", plaintext[:4])[0] == ts
     finally:
-        await node.stop()
+        await transport.stop()
         await bridge.close()
 
 
@@ -334,14 +334,15 @@ async def test_frame_loop_survives_inject_err(tmp_path):
         host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="s",
         advert_interval_seconds=0.1, response_delay_seconds=0.0,
     )
-    node = SensorNode(Settings.load({"items": ITEMS}), transport)
-    await node.start()
+    await transport.start(
+        SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
+    )
     try:
         assert await _until(lambda: len(bridge.injected) >= 1)  # advert attempted, got ERR
         await asyncio.sleep(0.15)  # loop keeps running despite ERR
         assert len(bridge.injected) >= 2  # retried on the next interval
     finally:
-        await node.stop()
+        await transport.stop()
         await bridge.close()
 
 

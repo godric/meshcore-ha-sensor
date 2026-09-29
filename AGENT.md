@@ -237,9 +237,8 @@ openhop_sensor_node/
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
   sensors.py             # sensor-item model + value providers (random | home_assistant)
   home_assistant.py      # HA WebSocket feed (hass-client), unit conversion, cache
-  telemetry.py           # GET_TELEMETRY_DATA request parse + response build
-  node.py                # SensorNode orchestration (transport-neutral)
-  transport.py           # MeshTransport interface + LoopbackTransport (demo/tests)
+  telemetry.py           # telemetry LPP body (self GPS + items, permission-gated)
+  node.py                # SensorNode: items, HA source, telemetry_lpp()
   mesh_transport.py      # CompanionRawTransport: dedicated SENSOR node via a companion
   main.py                # CLI entrypoint `openhop-sensor-node --config PATH`
 tests/                   # pytest: cayenne, sensors, telemetry, node, config, main,
@@ -250,20 +249,20 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 ## 6. Config + running locally
 - `openhop-sensor-node --config PATH` (default `./config.yaml`). Missing/invalid
   config → exit 2 with `configuration error: …`.
-- `data_dir` (identity + known senders) defaults to the config file's directory;
+- `data_dir` (the generated identity) defaults to the config file's directory;
   a relative `data_dir` resolves against it, never the cwd.
-- `transport.mode`: `none` (aliases `loopback`, `demo`) or `companion_raw`
-  (aliases `companion`, `raw`), normalized in `config._parse_transport`.
-  `companion_host` is required for `companion_raw`; port defaults to `5000`.
-- `make smoke` decodes what `config.example.yaml` would serve; `make run` runs
-  `./config.yaml`. With `transport.mode: none` the demo loop logs telemetry every
-  `poll_interval_seconds` without any radio.
+- Required: `companion.host` (port defaults to `5000`) and at least one item.
+  There is no demo/offline mode (removed 2026-09-29 by the user, with the
+  `LoopbackTransport`, the plaintext request path and `poll_interval_seconds`):
+  REQ parsing is `openhop_core`'s, the node only builds the LPP body.
+- `make smoke` (`scripts/smoke.py [config]`) prints the telemetry a config would
+  serve without a radio; `make run` runs `./config.yaml`.
 
 ## 7. On-air procedure with a stock companion
 1. Flash a MeshCore `*_companion_radio_wifi` build (current release: needs CMD 65)
    with `WIFI_SSID`/`WIFI_PWD` set; note its IP (shown on the display, or from
    your router).
-2. Config: `transport: {mode: companion_raw, companion_host: <ip>}`; run the app.
+2. Config: `companion: {host: <ip>}` plus your `items`; run the app.
    Do not connect a phone app to this companion (single client, §4).
 3. Expected logs: "connected to companion", "sent SENSOR advert". A
    "does not support CMD_SEND_RAW_PACKET" warning means the firmware is too old.

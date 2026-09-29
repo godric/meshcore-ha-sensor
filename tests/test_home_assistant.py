@@ -15,7 +15,6 @@ from openhop_sensor_node import cayenne_lpp as lpp
 from openhop_sensor_node.config import Settings
 from openhop_sensor_node.home_assistant import HomeAssistantConfig, HomeAssistantSource
 from openhop_sensor_node.node import SensorNode
-from openhop_sensor_node.transport import LoopbackTransport
 
 TOKEN = "test-token"
 HA_VERSION = "2026.9.4"
@@ -362,6 +361,7 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
     await ha.set("sensor.outside", "19.3", unit="°C")
     settings = Settings.load(
         {
+            "companion": {"host": "127.0.0.1"},
             "home_assistant": {"url": ha.url, "token": TOKEN},
             "items": [
                 {
@@ -381,7 +381,7 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
             ],
         }
     )
-    node = SensorNode(settings, LoopbackTransport())
+    node = SensorNode(settings)
     await node.start()
     try:
         decoded = await _decoded_when(node, lambda d: any(e["channel"] == 2 for e in d))
@@ -403,6 +403,7 @@ async def test_node_serves_device_class_inferred_items(ha):
     await ha.set("sensor.uv", "3.1", unit="UV index")
     settings = Settings.load(
         {
+            "companion": {"host": "127.0.0.1"},
             "home_assistant": {"url": ha.url, "token": TOKEN},
             "items": [
                 {"name": "lux", "source": "home_assistant", "entity_id": "sensor.lux"},
@@ -413,7 +414,7 @@ async def test_node_serves_device_class_inferred_items(ha):
             ],
         }
     )
-    node = SensorNode(settings, LoopbackTransport())
+    node = SensorNode(settings)
     await node.start()
     try:
         decoded = await _decoded_when(node, lambda d: len(d) == 4)

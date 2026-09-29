@@ -2,9 +2,9 @@
 
 Precedence: environment variables (uppercased key) override values in the YAML
 config file (``--config``, default ``config.yaml``), which override built-in
-defaults. Partial ``transport`` and ``home_assistant`` blocks are merged over
+defaults. Partial ``companion`` and ``home_assistant`` blocks are merged over
 their defaults; ``HOME_ASSISTANT_URL`` / ``HOME_ASSISTANT_TOKEN`` override the
-Home Assistant url/token.
+Home Assistant url/token. ``companion.host`` is required.
 """
 
 from __future__ import annotations
@@ -23,16 +23,6 @@ from .sensors import SOURCE_HOME_ASSISTANT, SOURCES, item_channel
 DEFAULT_CONFIG_PATH = "config.yaml"
 # Stock MeshCore companion firmware's TCP_PORT (examples/companion_radio/main.cpp).
 DEFAULT_COMPANION_PORT = 5000
-TRANSPORT_NONE = "none"
-TRANSPORT_COMPANION = "companion_raw"
-_TRANSPORT_ALIASES = {
-    "none": TRANSPORT_NONE,
-    "loopback": TRANSPORT_NONE,
-    "demo": TRANSPORT_NONE,
-    "companion_raw": TRANSPORT_COMPANION,
-    "companion": TRANSPORT_COMPANION,
-    "raw": TRANSPORT_COMPANION,
-}
 
 DEFAULTS: dict[str, Any] = {
     "node_name": "openhop-sensor",
@@ -47,13 +37,9 @@ DEFAULTS: dict[str, Any] = {
     "latitude": None,
     "longitude": None,
     "telemetry_permissions": 7,
-    "poll_interval_seconds": 10.0,
     "advert_interval_seconds": 3600.0,
-    "transport": {
-        "mode": TRANSPORT_NONE,
-        "companion_host": "",
-        "companion_port": DEFAULT_COMPANION_PORT,
-    },
+    # The MeshCore companion (WiFi/TCP firmware) used as the radio. host is required.
+    "companion": {"host": "", "port": DEFAULT_COMPANION_PORT},
     # Only used by items with "source": "home_assistant". token = HA long-lived
     # access token (HA profile -> Security). max_age_seconds: how long the last
     # values are still served after the WebSocket connection to HA drops.
@@ -73,6 +59,12 @@ class ConfigError(ValueError):
     """Raised when configuration is invalid."""
 
 
+@dataclass(frozen=True)
+class CompanionConfig:
+    host: str
+    port: int
+
+
 @dataclass
 class Settings:
     node_name: str
@@ -81,9 +73,8 @@ class Settings:
     latitude: float | None
     longitude: float | None
     telemetry_permissions: int
-    poll_interval_seconds: float
     advert_interval_seconds: float
-    transport: dict[str, Any]
+    companion: CompanionConfig
     home_assistant: HomeAssistantConfig
     items: list[dict[str, Any]]
     log_level: str
@@ -126,7 +117,7 @@ class Settings:
         """
         raw = dict(DEFAULTS)
         raw.update(config)
-        for block in ("transport", "home_assistant"):
+        for block in ("companion", "home_assistant"):
             value = raw.get(block)
             if not isinstance(value, dict):
                 raise ConfigError(f"{block} must be a mapping")
@@ -140,9 +131,8 @@ class Settings:
                 latitude=_optional_float(raw.get("latitude")),
                 longitude=_optional_float(raw.get("longitude")),
                 telemetry_permissions=int(raw["telemetry_permissions"]),
-                poll_interval_seconds=float(raw["poll_interval_seconds"]),
                 advert_interval_seconds=float(raw["advert_interval_seconds"]),
-                transport=_parse_transport(raw["transport"]),
+                companion=_parse_companion(raw["companion"]),
                 home_assistant=HomeAssistantConfig(
                     url=str(raw["home_assistant"]["url"] or "").strip(),
                     token=str(raw["home_assistant"]["token"] or "").strip(),
@@ -177,28 +167,17 @@ def _resolve_data_dir(value: Any, base_dir: Path | None) -> Path | None:
     return path
 
 
-def _parse_transport(raw: dict[str, Any]) -> dict[str, Any]:
-    mode = str(raw["mode"] or TRANSPORT_NONE).strip().lower()
-    if mode not in _TRANSPORT_ALIASES:
-        raise ConfigError(
-            f"unknown transport.mode {mode!r}; use {TRANSPORT_NONE!r} (local demo) or "
-            f"{TRANSPORT_COMPANION!r} (sensor node via a MeshCore companion over TCP)"
-        )
-    mode = _TRANSPORT_ALIASES[mode]
-    host = str(raw["companion_host"] or "").strip()
-    port = raw["companion_port"]
+def _parse_companion(raw: dict[str, Any]) -> CompanionConfig:
+    host = str(raw["host"] or "").strip()
+    if not host:
+        raise ConfigError("companion.host is required (the companion's IP address or hostname)")
+    port = raw["port"]
     if isinstance(port, bool):
-        raise ConfigError("transport.companion_port must be an integer")
+        raise ConfigError("companion.port must be an integer")
     port = int(port)
-    if mode == TRANSPORT_COMPANION:
-        if not host:
-            raise ConfigError(
-                "transport.companion_host is required for mode companion_raw "
-                "(the companion's IP address or hostname)"
-            )
-        if not 0 <= port <= 0xFFFF:
-            raise ConfigError("transport.companion_port must be 0..65535")
-    return {"mode": mode, "companion_host": host, "companion_port": port}
+    if not 1 <= port <= 0xFFFF:
+        raise ConfigError("companion.port must be 1..65535")
+    return CompanionConfig(host=host, port=port)
 
 
 def _apply_env_overrides(raw: dict[str, Any]) -> None:
@@ -207,7 +186,6 @@ def _apply_env_overrides(raw: dict[str, Any]) -> None:
         "latitude": float,
         "longitude": float,
         "telemetry_permissions": int,
-        "poll_interval_seconds": float,
         "advert_interval_seconds": float,
         "log_level": str,
     }
@@ -225,8 +203,6 @@ def _apply_env_overrides(raw: dict[str, Any]) -> None:
 
 
 def _validate(settings: Settings) -> None:
-    if settings.poll_interval_seconds <= 0:
-        raise ConfigError("poll_interval_seconds must be > 0")
     if settings.advert_interval_seconds <= 0:
         raise ConfigError("advert_interval_seconds must be > 0")
     if not 0 <= settings.telemetry_permissions <= 0xFF:
@@ -246,6 +222,8 @@ def _validate(settings: Settings) -> None:
         raise ConfigError("longitude must be -180..180")
     if not isinstance(settings.items, list):
         raise ConfigError("items must be a list")
+    if not settings.items:
+        raise ConfigError("items: configure at least one item to report")
     for item in settings.items:
         if not isinstance(item, dict):
             raise ConfigError(f"each item must be an object: {item!r}")

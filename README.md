@@ -61,9 +61,8 @@ Example:
 node_name: balcony-weather
 latitude: 51.5074
 longitude: -0.1278
-transport:
-  mode: companion_raw
-  companion_host: 192.168.1.50
+companion:
+  host: 192.168.1.50
 home_assistant:
   url: http://homeassistant.local:8123
   token: <long-lived access token>
@@ -77,7 +76,7 @@ items:
     lpp_type: temperature
     unit: "°C"
     channel: 4
-  - {name: demo, lpp_type: relative_humidity, channel: 5, min: 35.0, max: 65.0}
+  - {name: random, lpp_type: relative_humidity, channel: 5, min: 35.0, max: 65.0}
 ```
 
 ### Top-level keys
@@ -90,15 +89,14 @@ items:
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
 | `advert_interval_seconds` | `3600` | How often the SENSOR advert is flooded. |
-| `poll_interval_seconds` | `10` | Demo mode only (`transport.mode: "none"`): how often telemetry is sampled and logged. |
-| `transport` | see below | How the node reaches the mesh. |
+| `companion` | see below | The companion radio the node talks through. `host` is required. |
 | `home_assistant` | see below | HA connection; only needed if an item uses it. |
-| `items` | `[]` | The readings the node serves (see [Items](#items)). |
+| `items` | required | The readings the node serves, at least one (see [Items](#items)). |
 | `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 
 Environment variables named after a key in upper case (`NODE_NAME`, `LATITUDE`,
-`LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`,
-`POLL_INTERVAL_SECONDS`, `LOG_LEVEL`) override the config file.
+`LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`, `LOG_LEVEL`)
+override the config file.
 
 **`identity_key`** — the sensor node's own private-key seed. Leave empty to
 auto-generate once and persist it at `<data_dir>/sensor_identity.hex` (mode
@@ -123,15 +121,14 @@ stored them. The app logs a warning if the companion reports its contact table
 full. Replay watermarks are kept in memory, as MeshCore's own sensor firmware
 does.
 
-### `transport`
+### `companion`
 
 A partial block is merged over these defaults.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `"none"` | `"companion_raw"`: a real mesh node through a companion radio. `"none"`: local demo that only logs telemetry. |
-| `companion_host` | `""` | Companion's IP address or hostname; required for `companion_raw`. |
-| `companion_port` | `5000` | Companion's TCP port (stock firmware: `5000`). |
+| `host` | required | The companion's IP address or hostname. |
+| `port` | `5000` | The companion's TCP port (stock firmware: `5000`). |
 
 ### `home_assistant`
 
@@ -241,7 +238,7 @@ starts again from HA's current states.
 make venv        # .venv + editable install with dev deps
 make test        # unit tests
 make lint        # ruff
-make smoke       # decode the telemetry config.example.yaml would serve (no radio)
+make smoke       # print the telemetry config.example.yaml would serve (no radio)
 make run         # run with ./config.yaml (CONFIG=path to override)
 make build       # build the wheel
 ```

@@ -22,17 +22,12 @@ telemetry_permissions: 7
 # How often the SENSOR advert is flooded.
 advert_interval_seconds: 3600
 
-# Demo mode only (transport.mode: none): how often telemetry is sampled and logged.
-poll_interval_seconds: 10
-
-transport:
-  # none: local demo that only logs telemetry.
-  # companion_raw: a real mesh node through a MeshCore companion (WiFi/TCP firmware).
-  mode: none
-  # Required for companion_raw: the companion's IP address or hostname.
-  companion_host: ""
+# The MeshCore companion (companion_radio WiFi/TCP firmware) used as the radio.
+companion:
+  # Required: the companion's IP address or hostname.
+  host: 192.168.1.50
   # Stock companion firmware listens on 5000.
-  companion_port: 5000
+  port: 5000
 
 # Only needed if an item uses source: home_assistant. Values arrive over HA's
 # WebSocket API as they change (no polling).
@@ -45,6 +40,8 @@ home_assistant:
   # Connect + authenticate + subscribe timeout.
   timeout_seconds: 10
 
+# What the node reports (at least one). random: uniform in [min, max];
+# home_assistant: an entity's state or attribute.
 items:
   - name: temperature
     lpp_type: temperature

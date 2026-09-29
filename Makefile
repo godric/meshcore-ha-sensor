@@ -3,7 +3,7 @@
 #   make venv          create .venv and install dev deps (editable)
 #   make test          run the unit tests
 #   make lint          ruff check
-#   make smoke         decode the telemetry config.example.yaml would serve (no radio)
+#   make smoke         print the telemetry config.example.yaml would serve, no radio
 #   make run           run the node with ./config.yaml (CONFIG=path to override)
 #   make build         build the wheel into dist/
 #   make research      (re)clone protocol ground-truth into .research/

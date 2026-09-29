@@ -67,7 +67,6 @@ from openhop_core.protocol.packet import Packet
 from openhop_core.protocol.packet_builder import PacketBuilder
 
 from .config import ConfigError
-from .transport import MeshTransport
 
 if TYPE_CHECKING:
     from .node import SensorNode
@@ -107,7 +106,9 @@ class SensorClient:
         return False
 
 
-class CompanionRawTransport(MeshTransport):
+class CompanionRawTransport:
+    """Serves a :class:`SensorNode` on the mesh through a companion (see module doc)."""
+
     def __init__(
         self,
         *,
