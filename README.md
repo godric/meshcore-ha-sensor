@@ -11,7 +11,7 @@ firmware) as its radio. No sensor firmware to write.
 > Sensor and a phone's telemetry request is answered. That on-air run went
 > through an openHop Repeater's companion bridge, which speaks the same frames as
 > stock firmware. A run against a stock companion is still pending. The Home
-> Assistant source is tested against a fake HA server, not yet a live one.
+> Assistant source is tested against a fake HA WebSocket server, not yet a live one.
 
 ## How it works
 
@@ -41,7 +41,7 @@ replies) and uses the companion only as a raw radio over its TCP frame interface
 ## Install & run
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install .
+python3.14 -m venv .venv && .venv/bin/pip install .   # needs Python ≥ 3.14
 cp config.example.yaml config.yaml   # then edit it
 .venv/bin/openhop-sensor-node --config config.yaml
 ```
@@ -136,9 +136,8 @@ A partial block is merged over these defaults.
 |---|---|---|
 | `url` | `""` | e.g. `http://homeassistant.local:8123`. Env `HOME_ASSISTANT_URL` overrides. |
 | `token` | `""` | Long-lived access token (HA profile → Security). Env `HOME_ASSISTANT_TOKEN` overrides. |
-| `poll_interval_seconds` | `30` | How often every mapped entity is fetched. |
-| `max_age_seconds` | `600` | A value older than this is no longer served. |
-| `timeout_seconds` | `10` | Per-request HTTP timeout. |
+| `max_age_seconds` | `600` | How long the last values are still served after the connection to HA drops. |
+| `timeout_seconds` | `10` | Time allowed to connect, authenticate and subscribe. |
 
 The token is stored in plain text in the config file: keep it readable only by
 you (`chmod 600 config.yaml`), use a dedicated HA user whenever you can, or pass
@@ -214,20 +213,22 @@ UV-index sensors) is sent unitless, its number unconverted: `analog_input`, or
 `generic_sensor` when the value doesn't fit ±327.67. Set `lpp_type` explicitly to
 keep the type fixed.
 
-A background poller fetches every mapped entity each
-`home_assistant.poll_interval_seconds` and caches it. Mesh queries are answered
-from that cache and never wait on HA.
+The node keeps a WebSocket connection to HA (`/api/websocket`) and subscribes to
+the mapped entities. HA sends their current state, then pushes every change, and
+the node caches it. Mesh queries are answered from that cache and never wait on
+HA.
 
 An item is **left out of the telemetry response** (the other readings are
 unaffected) when any of these hold:
-- it has not been fetched yet;
+- the entity has not been received yet, does not exist, or was removed;
 - HA reports a non-numeric state such as `unavailable`;
 - its unit is not convertible;
 - the value is outside the LPP type's range;
-- the last good value is older than `home_assistant.max_age_seconds`.
+- the connection to HA has been down for longer than `home_assistant.max_age_seconds`.
 
-If HA is unreachable, the node keeps serving the last good value until it hits
-that age limit.
+If HA becomes unreachable, the node keeps serving the last values until that
+limit and reconnects on its own (backoff 1 s up to 60 s). After reconnecting it
+starts again from HA's current states.
 
 ## Develop & test
 

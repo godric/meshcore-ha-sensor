@@ -478,7 +478,7 @@ class CompanionRawTransport(MeshTransport):
             while True:
                 try:
                     frame = await asyncio.wait_for(self._resp_queue.get(), timeout=timeout)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # No request IDs: a late OK would poison the next command. Drop
                     # the connection so _run reconnects with a fresh queue.
                     self._close_writer()
@@ -503,7 +503,7 @@ class CompanionRawTransport(MeshTransport):
             frame = await self._command(
                 payload, label="send_raw_packet", expected={RESP_CODE_OK, RESP_CODE_ERR}
             )
-        except (asyncio.TimeoutError, ConnectionError, MeshProtocolError) as exc:
+        except (TimeoutError, ConnectionError, MeshProtocolError) as exc:
             logger.warning("raw inject failed: %s", exc)
             return False
         if frame[0] != RESP_CODE_OK:

@@ -1,70 +1,115 @@
-"""Home Assistant value source: REST fetch, unit conversion, cache/staleness, node use.
+"""Home Assistant value source: WebSocket feed, unit conversion, staleness, node use.
 
-Uses a real local HTTP server standing in for HA's ``/api/states/<entity_id>``.
+Connection behaviour runs against a local aiohttp server speaking HA's WebSocket
+API (auth handshake, ``subscribe_entities`` snapshot + pushed compressed diffs).
+Value handling is driven with the same compressed events directly.
 """
 
 import asyncio
-import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
 
 import pytest
+from aiohttp import web
 
 from openhop_sensor_node import cayenne_lpp as lpp
 from openhop_sensor_node.config import Settings
-from openhop_sensor_node.home_assistant import HomeAssistantConfig, HomeAssistantPoller
+from openhop_sensor_node.home_assistant import HomeAssistantConfig, HomeAssistantSource
 from openhop_sensor_node.node import SensorNode
 from openhop_sensor_node.transport import LoopbackTransport
 
 TOKEN = "test-token"
+HA_VERSION = "2026.9.4"
+
+
+def compressed(state, unit: str | None = None, **attributes) -> dict:
+    """An entity in HA's compressed state format (``subscribe_entities``)."""
+    if unit is not None:
+        attributes["unit_of_measurement"] = unit
+    return {"s": state, "a": attributes}
 
 
 class FakeHA:
-    """Serves ``states[entity_id]``; ``status`` forces an HTTP error code."""
+    """HA's WebSocket API: auth, ``subscribe_entities`` snapshot, pushed events."""
 
     def __init__(self) -> None:
         self.states: dict[str, dict] = {}
-        self.status: int | None = None
-        fake = self
+        self.token = TOKEN
+        self.auth_attempts = 0
+        self._subs: list[tuple[web.WebSocketResponse, int, list[str]]] = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                entity_id = self.path.removeprefix("/api/states/")
-                if fake.status or self.headers.get("Authorization") != f"Bearer {TOKEN}":
-                    self.send_response(fake.status or 401)
-                    self.end_headers()
-                    return
-                if entity_id not in fake.states:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                body = json.dumps(fake.states[entity_id]).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_get("/api/websocket", self._handle)
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, "127.0.0.1", 0).start()
+        self.url = f"http://127.0.0.1:{self._runner.addresses[0][1]}"
 
-            def log_message(self, *args):
-                pass
+    async def close(self) -> None:
+        await self._runner.cleanup()
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(
-            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-        ).start()
+    async def _handle(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "auth_required", "ha_version": HA_VERSION})
+        auth = await ws.receive_json()
+        self.auth_attempts += 1
+        if auth.get("access_token") != self.token:
+            await ws.send_json({"type": "auth_invalid", "message": "Invalid access token"})
+            await ws.close()
+            return ws
+        await ws.send_json({"type": "auth_ok", "ha_version": HA_VERSION})
+        try:
+            async for msg in ws:
+                cmd = msg.json()
+                await ws.send_json(
+                    {"id": cmd["id"], "type": "result", "success": True, "result": None}
+                )
+                if cmd["type"] == "subscribe_entities":
+                    ids = cmd["entity_ids"]
+                    self._subs.append((ws, cmd["id"], ids))
+                    snapshot = {e: self.states[e] for e in ids if e in self.states}
+                    await ws.send_json({"id": cmd["id"], "type": "event", "event": {"a": snapshot}})
+        finally:
+            self._subs = [s for s in self._subs if s[0] is not ws]
+        return ws
 
-    def set(self, entity_id: str, state, unit: str | None = None, **attributes) -> None:
-        if unit is not None:
-            attributes["unit_of_measurement"] = unit
-        self.states[entity_id] = {"entity_id": entity_id, "state": state, "attributes": attributes}
+    async def push(self, event: dict) -> None:
+        """Send ``event`` to every subscription, filtered to its entities."""
+        for ws, sub_id, ids in list(self._subs):
+            filtered = {}
+            for kind, entries in event.items():
+                if kind == "r":
+                    selected = [e for e in entries if e in ids]
+                else:
+                    selected = {e: v for e, v in entries.items() if e in ids}
+                if selected:
+                    filtered[kind] = selected
+            if filtered:
+                await ws.send_json({"id": sub_id, "type": "event", "event": filtered})
+
+    async def set(self, entity_id: str, state, unit: str | None = None, **attributes) -> None:
+        """Set an entity's state and push it like HA does (add, or diff)."""
+        full = compressed(state, unit, **attributes)
+        existed = entity_id in self.states
+        self.states[entity_id] = full
+        if existed:
+            await self.push({"c": {entity_id: {"+": full}}})
+        else:
+            await self.push({"a": {entity_id: full}})
+
+    async def drop(self) -> None:
+        """Close every open connection (HA restarting)."""
+        for ws, _, _ in list(self._subs):
+            await ws.close()
 
 
 @pytest.fixture
-def ha():
+async def ha():
     fake = FakeHA()
+    await fake.start()
     yield fake
-    fake.server.shutdown()
-    fake.server.server_close()
+    await fake.close()
 
 
 class Clock:
@@ -75,63 +120,145 @@ class Clock:
         return self.now
 
 
-def _poller(ha, clock=None, token=TOKEN, max_age=60.0):
-    cfg = HomeAssistantConfig(
-        url=ha.url,
-        token=token,
-        poll_interval_seconds=0.01,
-        max_age_seconds=max_age,
-        timeout_seconds=2.0,
+def _config(url: str = "http://ha.invalid:8123", token: str = TOKEN, max_age: float = 60.0):
+    return HomeAssistantConfig(url=url, token=token, max_age_seconds=max_age, timeout_seconds=2.0)
+
+
+def _source(ha: FakeHA, clock=None, token: str = TOKEN, max_age: float = 60.0):
+    return HomeAssistantSource(
+        _config(ha.url, token, max_age), clock=clock or Clock(), reconnect_delays=(0.01,)
     )
-    return HomeAssistantPoller(cfg, clock=clock or Clock())
 
 
-def test_state_is_fetched_with_token_and_converted_to_lpp_unit(ha):
-    ha.set("sensor.outside", "68", unit="°F")
-    ha.set("sensor.pressure", "29.92", unit="inHg")
-    poller = _poller(ha)
-    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
-    pres = poller.bind(
+async def until(condition, timeout: float = 3.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@contextlib.asynccontextmanager
+async def running(source: HomeAssistantSource):
+    stop = asyncio.Event()
+    task = asyncio.create_task(source.run(stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+
+
+def _fed(states: dict[str, dict], **binding):
+    """A source bound to one item, fed a live snapshot of ``states`` (no server)."""
+    source = HomeAssistantSource(_config(), clock=Clock())
+    read = source.bind(name="x", channel=2, **binding)
+    source.on_connected()
+    source.on_event({"a": states})
+    return source, read
+
+
+# ------------------------------------------------------------------ connection
+
+
+async def test_states_are_pushed_and_converted_to_lpp_unit(ha):
+    await ha.set("sensor.outside", "68", unit="°F")
+    await ha.set("sensor.pressure", "29.92", unit="inHg")
+    source = _source(ha)
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    pres = source.bind(
         name="p", lpp_type="barometric_pressure", channel=3, entity_id="sensor.pressure"
     )
-    assert temp() is None  # nothing fetched yet
-    poller.poll_once()
-    assert temp() == ("temperature", pytest.approx(20.0))
-    assert pres() == ("barometric_pressure", pytest.approx(1013.2, abs=0.1))
+    assert temp() is None  # nothing received yet
+    async with running(source):
+        await until(lambda: temp() is not None)
+        assert temp() == ("temperature", pytest.approx(20.0))
+        assert pres() == ("barometric_pressure", pytest.approx(1013.2, abs=0.1))
+
+        await ha.set("sensor.outside", "86", unit="°F")  # pushed, not polled
+        await until(lambda: temp()[1] == pytest.approx(30.0))
 
 
-def test_wrong_token_serves_nothing(ha):
-    ha.set("sensor.outside", "20", unit="°C")
-    poller = _poller(ha, token="wrong")
-    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
-    poller.poll_once()
-    assert temp() is None
+async def test_wrong_token_serves_nothing(ha):
+    await ha.set("sensor.outside", "20", unit="°C")
+    source = _source(ha, token="wrong")
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    async with running(source):
+        await until(lambda: ha.auth_attempts >= 2)  # rejected, and retried
+        assert temp() is None
+        assert not source.live
 
 
-def test_fetch_failure_keeps_last_value_until_max_age(ha):
+async def test_connection_loss_keeps_last_value_until_max_age(ha):
     clock = Clock()
-    ha.set("sensor.outside", "21.5", unit="°C")
-    poller = _poller(ha, clock=clock, max_age=60.0)
-    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
-    poller.poll_once()
+    await ha.set("sensor.outside", "21.5", unit="°C")
+    source = _source(ha, clock=clock, max_age=60.0)
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    async with running(source):
+        await until(lambda: temp() is not None)
+        ha.token = "rotated"  # reconnects now fail
+        await ha.drop()
+        await until(lambda: not source.live)
 
-    ha.status = 500  # HA down / erroring
-    clock.now += 30
-    poller.poll_once()
-    assert temp() == ("temperature", pytest.approx(21.5))  # still fresh enough
-
-    clock.now += 31  # 61 s since the last good fetch
-    assert temp() is None
+        clock.now += 30
+        assert temp() == ("temperature", pytest.approx(21.5))  # still within max_age
+        clock.now += 31  # 61 s since the connection was lost
+        assert temp() is None
 
 
-def test_unavailable_state_drops_value_immediately(ha):
-    ha.set("sensor.outside", "21.5", unit="°C")
-    poller = _poller(ha)
-    temp = poller.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
-    poller.poll_once()
-    ha.set("sensor.outside", "unavailable", unit="°C")
-    poller.poll_once()
-    assert temp() is None
+async def test_reconnect_resumes_with_current_state(ha):
+    await ha.set("sensor.outside", "21.5", unit="°C")
+    source = _source(ha)
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    async with running(source):
+        await until(lambda: temp() is not None)
+        ha.states["sensor.outside"] = compressed("25", unit="°C")  # changed while down
+        await ha.drop()
+        await until(lambda: temp()[1] == pytest.approx(25.0))
+        assert source.live
+
+
+# -------------------------------------------------------------- state handling
+
+
+def test_unavailable_state_drops_value_immediately():
+    source, read = _fed(
+        {"sensor.x": compressed("21.5", unit="°C")}, lpp_type="temperature", entity_id="sensor.x"
+    )
+    assert read() == ("temperature", pytest.approx(21.5))
+    source.on_event({"c": {"sensor.x": {"+": {"s": "unavailable"}}}})
+    assert read() is None
+
+
+def test_attribute_diffs_are_merged():
+    lounge = compressed("heat", current_temperature=70.7, hvac_action="heating")
+    source, read = _fed(
+        {"climate.lounge": lounge},
+        lpp_type="temperature",
+        entity_id="climate.lounge",
+        attribute="current_temperature",
+        unit="°F",
+    )
+    assert read() == ("temperature", pytest.approx(21.5))
+    # HA sends only the changed attributes; the others must be kept.
+    source.on_event({"c": {"climate.lounge": {"+": {"a": {"hvac_action": "idle"}}}}})
+    assert read() == ("temperature", pytest.approx(21.5))
+    source.on_event({"c": {"climate.lounge": {"+": {"a": {"current_temperature": 72.5}}}}})
+    assert read() == ("temperature", pytest.approx(22.5))
+    source.on_event({"c": {"climate.lounge": {"-": {"a": ["current_temperature"]}}}})
+    assert read() is None
+
+
+def test_missing_and_removed_entities_are_unavailable():
+    source = HomeAssistantSource(_config(), clock=Clock())
+    missing = source.bind(name="m", lpp_type="temperature", channel=2, entity_id="sensor.nope")
+    present = source.bind(name="p", lpp_type="temperature", channel=2, entity_id="sensor.x")
+    source.on_connected()
+    source.on_event({"a": {"sensor.x": compressed("20", unit="°C")}})
+    assert missing() is None
+    assert present() == ("temperature", pytest.approx(20.0))
+    source.on_event({"r": ["sensor.x"]})
+    assert present() is None
+    source.on_event({"a": {"sensor.x": compressed("19", unit="°C")}})  # re-added
+    assert present() == ("temperature", pytest.approx(19.0))
 
 
 @pytest.mark.parametrize(
@@ -142,26 +269,19 @@ def test_unavailable_state_drops_value_immediately(ha):
         ("voltage", "-1", "V"),  # voltage is unsigned in LPP
     ],
 )
-def test_unservable_values_are_unavailable(ha, lpp_type, state, unit):
-    ha.set("sensor.x", state, unit=unit)
-    poller = _poller(ha)
-    read = poller.bind(name="x", lpp_type=lpp_type, channel=2, entity_id="sensor.x")
-    poller.poll_once()
+def test_unservable_values_are_unavailable(lpp_type, state, unit):
+    _, read = _fed({"sensor.x": compressed(state, unit)}, lpp_type=lpp_type, entity_id="sensor.x")
     assert read() is None
 
 
-def test_attribute_with_configured_unit(ha):
-    ha.set("climate.lounge", "heat", current_temperature=70.7)
-    poller = _poller(ha)
-    read = poller.bind(
-        name="lounge",
+def test_attribute_with_configured_unit():
+    _, read = _fed(
+        {"climate.lounge": compressed("heat", current_temperature=70.7)},
         lpp_type="temperature",
-        channel=2,
         entity_id="climate.lounge",
         attribute="current_temperature",
         unit="°F",
     )
-    poller.poll_once()
     assert read() == ("temperature", pytest.approx(21.5))
 
 
@@ -177,11 +297,8 @@ def test_attribute_with_configured_unit(ha):
         ("generic_sensor", "42", "anything", 42.0),
     ],
 )
-def test_unit_conversion_per_type(ha, lpp_type, state, unit, expected):
-    ha.set("sensor.x", state, unit=unit)
-    poller = _poller(ha)
-    read = poller.bind(name="x", lpp_type=lpp_type, channel=2, entity_id="sensor.x")
-    poller.poll_once()
+def test_unit_conversion_per_type(lpp_type, state, unit, expected):
+    _, read = _fed({"sensor.x": compressed(state, unit)}, lpp_type=lpp_type, entity_id="sensor.x")
     assert read() == (lpp_type, pytest.approx(expected))
 
 
@@ -195,11 +312,12 @@ def test_unit_conversion_per_type(ha, lpp_type, state, unit, expected):
         ("temperature", "293.15", "K", ("temperature", 20.0)),
     ],
 )
-def test_lpp_type_inferred_from_device_class(ha, device_class, state, unit, expected):
-    ha.set("sensor.x", state, unit=unit, device_class=device_class)
-    poller = _poller(ha)
-    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
-    poller.poll_once()
+def test_lpp_type_inferred_from_device_class(device_class, state, unit, expected):
+    _, read = _fed(
+        {"sensor.x": compressed(state, unit, device_class=device_class)},
+        lpp_type=None,
+        entity_id="sensor.x",
+    )
     assert read() == (expected[0], pytest.approx(expected[1]))
 
 
@@ -211,30 +329,40 @@ def test_lpp_type_inferred_from_device_class(ha, device_class, state, unit, expe
         ("irradiance", "812.6", "W/m²", ("generic_sensor", 812.6)),  # beyond ±327.67
     ],
 )
-def test_uninferable_device_class_falls_back_to_unitless_type(
-    ha, device_class, state, unit, expected
-):
+def test_uninferable_device_class_falls_back_to_unitless_type(device_class, state, unit, expected):
     attrs = {"device_class": device_class} if device_class else {}
-    ha.set("sensor.x", state, unit=unit, **attrs)
-    poller = _poller(ha)
-    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
-    poller.poll_once()
+    _, read = _fed(
+        {"sensor.x": compressed(state, unit, **attrs)}, lpp_type=None, entity_id="sensor.x"
+    )
     assert read() == (expected[0], pytest.approx(expected[1]))
 
 
-def test_fallback_out_of_every_unitless_range_is_unavailable(ha):
-    ha.set("sensor.x", "-500", unit="dB")  # below analog_input, and generic is unsigned
-    poller = _poller(ha)
-    read = poller.bind(name="x", lpp_type=None, channel=2, entity_id="sensor.x")
-    poller.poll_once()
+def test_fallback_out_of_every_unitless_range_is_unavailable():
+    # Below analog_input's range, and generic_sensor is unsigned.
+    _, read = _fed({"sensor.x": compressed("-500", "dB")}, lpp_type=None, entity_id="sensor.x")
     assert read() is None
 
 
+# ------------------------------------------------------------------------ node
+
+
+async def _decoded_when(node: SensorNode, condition) -> list[dict]:
+    decoded: list[dict] = []
+
+    def ready() -> bool:
+        nonlocal decoded
+        decoded = lpp.decode(node.telemetry_lpp(0x07))
+        return condition(decoded)
+
+    await until(ready)
+    return decoded
+
+
 async def test_node_serves_ha_values_and_omits_missing_items(ha):
-    ha.set("sensor.outside", "19.3", unit="°C")
+    await ha.set("sensor.outside", "19.3", unit="°C")
     settings = Settings.load(
         {
-            "home_assistant": {"url": ha.url, "token": TOKEN, "poll_interval_seconds": 0.01},
+            "home_assistant": {"url": ha.url, "token": TOKEN},
             "items": [
                 {
                     "name": "outside",
@@ -256,15 +384,11 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
     node = SensorNode(settings, LoopbackTransport())
     await node.start()
     try:
-        for _ in range(200):  # background poller fills the cache
-            decoded = lpp.decode(node.telemetry_lpp(0x07))
-            if any(d["channel"] == 2 for d in decoded):
-                break
-            await asyncio.sleep(0.01)
+        decoded = await _decoded_when(node, lambda d: any(e["channel"] == 2 for e in d))
     finally:
         await node.stop()
 
-    # No location configured -> no ch1; ch3 (404 entity) omitted; ch4 keeps its channel.
+    # No location configured -> no ch1; ch3 (unknown entity) omitted; ch4 keeps its channel.
     assert [(d["channel"], d["type"]) for d in decoded] == [
         (2, "temperature"),
         (4, "voltage"),
@@ -273,13 +397,13 @@ async def test_node_serves_ha_values_and_omits_missing_items(ha):
 
 
 async def test_node_serves_device_class_inferred_items(ha):
-    ha.set("sensor.lux", "812", unit="lx", device_class="illuminance")
-    ha.set("sensor.rain", "3", unit="mm", device_class="precipitation")
-    ha.set("sensor.wind", "12.4", unit="km/h", device_class="wind_speed")
-    ha.set("sensor.uv", "3.1", unit="UV index")
+    await ha.set("sensor.lux", "812", unit="lx", device_class="illuminance")
+    await ha.set("sensor.rain", "3", unit="mm", device_class="precipitation")
+    await ha.set("sensor.wind", "12.4", unit="km/h", device_class="wind_speed")
+    await ha.set("sensor.uv", "3.1", unit="UV index")
     settings = Settings.load(
         {
-            "home_assistant": {"url": ha.url, "token": TOKEN, "poll_interval_seconds": 0.01},
+            "home_assistant": {"url": ha.url, "token": TOKEN},
             "items": [
                 {"name": "lux", "source": "home_assistant", "entity_id": "sensor.lux"},
                 {"name": "rain", "source": "home_assistant", "entity_id": "sensor.rain"},
@@ -292,11 +416,7 @@ async def test_node_serves_device_class_inferred_items(ha):
     node = SensorNode(settings, LoopbackTransport())
     await node.start()
     try:
-        for _ in range(200):
-            decoded = lpp.decode(node.telemetry_lpp(0x07))
-            if len(decoded) == 4:
-                break
-            await asyncio.sleep(0.01)
+        decoded = await _decoded_when(node, lambda d: len(d) == 4)
     finally:
         await node.stop()
 

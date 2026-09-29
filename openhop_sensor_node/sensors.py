@@ -31,7 +31,7 @@ from .cayenne_lpp import (
 )
 
 if TYPE_CHECKING:
-    from .home_assistant import HomeAssistantPoller
+    from .home_assistant import HomeAssistantSource
 
 SOURCE_RANDOM = "random"
 SOURCE_HOME_ASSISTANT = "home_assistant"
@@ -88,7 +88,7 @@ def _random_provider(lpp_type: str, low: float, high: float) -> Callable[[], tup
 
 def build_items(
     item_configs: list[dict],
-    ha: HomeAssistantPoller | None = None,
+    ha: HomeAssistantSource | None = None,
     reserved_bytes: int = 0,
 ) -> list[SensorItem]:
     """Build ``SensorItem``s from config dicts.
@@ -117,7 +117,7 @@ def build_items(
             )
         if source == SOURCE_HOME_ASSISTANT:
             if ha is None:
-                raise ValueError(f"item {name!r}: source home_assistant needs a poller")
+                raise ValueError(f"item {name!r}: source home_assistant needs an HA source")
             provider = ha.bind(
                 name=name,
                 lpp_type=lpp_type,

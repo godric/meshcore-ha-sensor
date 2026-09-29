@@ -167,4 +167,4 @@ def test_partial_home_assistant_block_merges_defaults_and_env_overrides(monkeypa
     s = Settings.load({"items": [HA_ITEM], "home_assistant": HA_BLOCK})
     assert s.home_assistant.url == HA_BLOCK["url"]
     assert s.home_assistant.token == "from-env"
-    assert s.home_assistant.poll_interval_seconds == 30.0  # default kept
+    assert s.home_assistant.max_age_seconds == 600.0  # default kept

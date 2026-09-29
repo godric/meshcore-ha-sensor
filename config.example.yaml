@@ -34,13 +34,15 @@ transport:
   # Stock companion firmware listens on 5000.
   companion_port: 5000
 
-# Only needed if an item uses source: home_assistant.
+# Only needed if an item uses source: home_assistant. Values arrive over HA's
+# WebSocket API as they change (no polling).
 # HOME_ASSISTANT_URL / HOME_ASSISTANT_TOKEN environment variables override these.
 home_assistant:
   url: ""
   token: ""
-  poll_interval_seconds: 30
+  # Keep serving the last values this long after the connection to HA drops.
   max_age_seconds: 600
+  # Connect + authenticate + subscribe timeout.
   timeout_seconds: 10
 
 items:

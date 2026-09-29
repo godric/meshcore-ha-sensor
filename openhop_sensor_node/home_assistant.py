@@ -1,43 +1,46 @@
-"""Home Assistant value source (phase 2).
+"""Home Assistant value source.
 
 Telemetry is answered synchronously on the RF path (``openhop_core``'s request
 handler calls :meth:`SensorNode.telemetry_lpp`), so Home Assistant is never
-queried per request. A background :class:`HomeAssistantPoller` fetches each
-mapped entity through HA's REST API (``GET /api/states/<entity_id>`` with a
-long-lived access token) and caches the latest value; item providers only read
-that cache.
+queried per request. A background :class:`HomeAssistantSource` holds a
+WebSocket connection (``hass-client``, long-lived access token) with a
+``subscribe_entities`` subscription for the mapped entities. HA pushes their
+current state, then every change, and each item's latest value is cached. Item
+providers only read that cache.
 
-An item's value is *unavailable* — and the item is omitted from the telemetry
-response, like firmware omits an absent sensor — when it has never been fetched,
-is older than ``max_age_seconds``, HA reports a non-numeric state
-(``unavailable``/``unknown``), its unit cannot be converted to the CayenneLPP
-unit, or it is outside the LPP type's encodable range. Transport errors (HA
-unreachable) keep serving the last good value until it ages out.
+An item's value is *unavailable*, and the item is left out of the telemetry
+response (like firmware leaves out an absent sensor), when: the entity has not
+been received, does not exist or was removed; HA reports a non-numeric state
+(``unavailable``/``unknown``); its unit cannot be converted to the CayenneLPP
+unit; it is outside the LPP type's encodable range; or the connection to HA has
+been down for longer than ``max_age_seconds``. While the connection is down the
+last values keep being served until that limit, and it reconnects with backoff.
 
 Items without an ``lpp_type`` take it from the entity's ``device_class``
-(:data:`DEVICE_CLASS_LPP_TYPES`), re-resolved on every fetch; a class with no
+(:data:`DEVICE_CLASS_LPP_TYPES`), re-resolved on every update; a class with no
 LPP type (or none at all) is sent unitless (:func:`fallback_lpp_type`).
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+import aiohttp
+from hass_client import HomeAssistantClient
+from hass_client.exceptions import BaseHassClientError, ConnectionFailed
 
 from .cayenne_lpp import LPP_TYPES, CayenneLPPError, encode_item
 
 logger = logging.getLogger(__name__)
 
-MAX_RESPONSE_BYTES = 1 << 20  # one entity state; far below this in practice
+# Delay before each reconnect attempt; the last one repeats. Reset once connected.
+RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 
 
 def _identity(v: float) -> float:
@@ -154,58 +157,22 @@ def unit_error(lpp_type: str, unit: str | None) -> str | None:
     return f"unit {unit!r} not convertible for {lpp_type} (known: {sorted(known)})"
 
 
-class HomeAssistantError(RuntimeError):
-    """Fetching an entity state failed (network, auth, missing entity, bad body)."""
-
-
 class ValueUnavailable(ValueError):
-    """The fetched state cannot be served as this item's telemetry value."""
+    """The received state cannot be served as this item's telemetry value."""
 
 
 @dataclass(frozen=True)
 class HomeAssistantConfig:
     url: str
     token: str
-    poll_interval_seconds: float
-    max_age_seconds: float
-    timeout_seconds: float
+    max_age_seconds: float  # keep serving last values this long after losing HA
+    timeout_seconds: float  # connect + authenticate + subscribe
 
 
-class HomeAssistantClient:
-    """Minimal blocking HA REST client (stdlib only; run it off the event loop)."""
-
-    def __init__(self, url: str, token: str, timeout_seconds: float) -> None:
-        self._base = url.rstrip("/")
-        self._token = token
-        self._timeout = timeout_seconds
-
-    def get_state(self, entity_id: str) -> dict[str, Any]:
-        url = f"{self._base}/api/states/{urllib.parse.quote(entity_id, safe='')}"
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {self._token}", "Accept": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                body = resp.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise HomeAssistantError("HTTP 401 unauthorized (check the access token)") from exc
-            if exc.code == 404:
-                raise HomeAssistantError(f"entity {entity_id!r} not found (HTTP 404)") from exc
-            raise HomeAssistantError(f"HTTP {exc.code}") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise HomeAssistantError(f"cannot reach {self._base}: {reason}") from exc
-        if len(body) > MAX_RESPONSE_BYTES:
-            raise HomeAssistantError(f"state body exceeds {MAX_RESPONSE_BYTES} bytes")
-        try:
-            state = json.loads(body)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HomeAssistantError(f"invalid JSON state: {exc}") from exc
-        if not isinstance(state, dict):
-            raise HomeAssistantError("state is not a JSON object")
-        return state
+def websocket_url(url: str) -> str:
+    """HA's WebSocket API endpoint for its ``http(s)://`` base URL."""
+    scheme, _, rest = url.rstrip("/").partition("://")
+    return f"{'wss' if scheme == 'https' else 'ws'}://{rest}/api/websocket"
 
 
 def extract_value(
@@ -268,28 +235,56 @@ class _Binding:
     unit: str | None
 
 
-class HomeAssistantPoller:
-    """Polls bound HA entities in the background and caches their values."""
+class _ConnectionLost(Exception):
+    """An established subscription dropped (``cause`` says why)."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+# Failures to reach, authenticate with, or subscribe to HA. All are retried.
+_CONNECTION_ERRORS = (BaseHassClientError, aiohttp.ClientError, OSError, TimeoutError)
+
+
+def _describe(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+class HomeAssistantSource:
+    """Keeps bound HA entities' values current over HA's WebSocket API.
+
+    :meth:`run` owns the connection and feeds :meth:`on_connected`,
+    :meth:`on_event` and :meth:`on_disconnected`, all on the event loop thread.
+    """
 
     def __init__(
         self,
         config: HomeAssistantConfig,
-        client: HomeAssistantClient | None = None,
         clock: Callable[[], float] = time.monotonic,
+        reconnect_delays: Sequence[float] = RECONNECT_DELAYS,
     ) -> None:
         self.config = config
-        self._client = client or HomeAssistantClient(
-            config.url, config.token, config.timeout_seconds
-        )
         self._clock = clock
+        self._reconnect_delays = reconnect_delays
         self._bindings: list[_Binding] = []
-        # binding idx -> (lpp_type, value, fetched_at)
-        self._cache: dict[int, tuple[str, float, float]] = {}
+        self._cache: dict[int, tuple[str, float]] = {}  # binding idx -> reading
+        # entity_id -> {"state": ..., "attributes": {...}}, rebuilt from each snapshot
+        self._states: dict[str, dict[str, Any]] = {}
+        self._awaiting_snapshot = False
+        self._live = False  # subscribed and holding a current snapshot
+        self._lost_at: float | None = None  # clock() when a live feed was lost
         self._status: dict[str, str] = {}  # log key -> last reported problem ("" = ok)
 
     @property
     def entity_ids(self) -> list[str]:
         return sorted({b.entity_id for b in self._bindings})
+
+    @property
+    def live(self) -> bool:
+        """Subscribed to HA and holding its current states."""
+        return self._live
 
     def bind(
         self,
@@ -312,58 +307,148 @@ class HomeAssistantPoller:
         return lambda: self._read(idx)
 
     def _read(self, idx: int) -> tuple[str, float] | None:
-        entry = self._cache.get(idx)
-        if entry is None:
+        reading = self._cache.get(idx)
+        if reading is None or self._live:
+            return reading
+        if self._lost_at is None or self._clock() - self._lost_at > self.config.max_age_seconds:
             return None
-        lpp_type, value, fetched_at = entry
-        if self._clock() - fetched_at > self.config.max_age_seconds:
-            return None
-        return lpp_type, value
+        return reading
 
-    def fetch_all(self) -> dict[str, dict[str, Any] | HomeAssistantError]:
-        """Blocking: fetch every bound entity once (each entity at most once)."""
-        results: dict[str, dict[str, Any] | HomeAssistantError] = {}
-        for entity_id in self.entity_ids:
-            try:
-                results[entity_id] = self._client.get_state(entity_id)
-            except HomeAssistantError as exc:
-                results[entity_id] = exc
-        return results
+    # ------------------------------------------------------------- feed events
+    def on_connected(self) -> None:
+        """A subscription is being set up; its first event is the full snapshot."""
+        self._awaiting_snapshot = True
 
-    def apply(self, results: dict[str, dict[str, Any] | HomeAssistantError]) -> None:
-        """Update the cache from :meth:`fetch_all` results (call on the loop thread)."""
-        now = self._clock()
-        for entity_id, result in results.items():
-            if isinstance(result, HomeAssistantError):
-                self._report(entity_id, f"fetch failed: {result}")
-            else:
-                self._report(entity_id, "")
+    def on_disconnected(self) -> None:
+        self._awaiting_snapshot = False
+        if self._live:
+            self._live = False
+            self._lost_at = self._clock()
+
+    def on_event(self, event: dict[str, Any]) -> None:
+        """Apply one ``subscribe_entities`` event (HA's compressed state format).
+
+        ``a``: entity_id -> full state (``s`` state, ``a`` attributes); ``c``:
+        entity_id -> diff (``+`` changed state/attributes, ``-`` removed attribute
+        keys); ``r``: removed entity_ids.
+        """
+        touched: set[str] = set()
+        if self._awaiting_snapshot:
+            self._awaiting_snapshot = False
+            self._states.clear()
+            touched.update(self.entity_ids)  # entities absent from it don't exist
+            self._live = True
+            self._lost_at = None
+        for entity_id, full in (event.get("a") or {}).items():
+            self._states[entity_id] = {
+                "state": full.get("s"),
+                "attributes": dict(full.get("a") or {}),
+            }
+            touched.add(entity_id)
+        for entity_id, diff in (event.get("c") or {}).items():
+            current = self._states.get(entity_id)
+            if current is None:
+                continue
+            added = diff.get("+") or {}
+            if "s" in added:
+                current["state"] = added["s"]
+            current["attributes"].update(added.get("a") or {})
+            for key in (diff.get("-") or {}).get("a") or ():
+                current["attributes"].pop(key, None)
+            touched.add(entity_id)
+        for entity_id in event.get("r") or ():
+            self._states.pop(entity_id, None)
+            touched.add(entity_id)
+        self._refresh(touched)
+
+    def _refresh(self, entity_ids: set[str]) -> None:
+        for entity_id in entity_ids & set(self.entity_ids):
+            self._report(
+                entity_id, "" if entity_id in self._states else "entity not found in Home Assistant"
+            )
         for idx, b in enumerate(self._bindings):
-            result = results.get(b.entity_id)
-            if result is None or isinstance(result, HomeAssistantError):
-                continue  # keep the last good value until it ages out
+            if b.entity_id not in entity_ids:
+                continue
+            state = self._states.get(b.entity_id)
+            if state is None:
+                self._cache.pop(idx, None)
+                continue
             key = f"{b.name} ({b.entity_id})"
             try:
-                lpp_type, value = extract_value(result, b.lpp_type, b.attribute, b.unit)
+                lpp_type, value = extract_value(state, b.lpp_type, b.attribute, b.unit)
                 encode_item(b.channel, lpp_type, value)  # must be encodable
             except (ValueUnavailable, CayenneLPPError) as exc:
                 self._cache.pop(idx, None)
                 self._report(key, f"unavailable: {exc}")
                 continue
-            self._cache[idx] = (lpp_type, value, now)
+            self._cache[idx] = (lpp_type, value)
             self._report(key, "")
 
-    def poll_once(self) -> None:
-        self.apply(self.fetch_all())
-
+    # -------------------------------------------------------------- connection
     async def run(self, stop: asyncio.Event) -> None:
-        """Poll until ``stop`` is set; fetches run in a worker thread."""
+        """Stay subscribed until ``stop`` is set, reconnecting with backoff."""
+        attempt = 0
         while not stop.is_set():
-            self.apply(await asyncio.to_thread(self.fetch_all))
+            subscribed = False
             try:
-                await asyncio.wait_for(stop.wait(), timeout=self.config.poll_interval_seconds)
-            except asyncio.TimeoutError:
+                subscribed = await self._serve(stop)
+            except _ConnectionLost as lost:
+                subscribed = True
+                self._report("connection", f"connection lost: {_describe(lost.cause)}")
+            except _CONNECTION_ERRORS as exc:
+                if isinstance(exc, TimeoutError):
+                    detail = f"no answer within {self.config.timeout_seconds:g}s"
+                else:
+                    detail = _describe(exc)
+                self._report("connection", f"cannot connect: {detail}")
+            if stop.is_set():
+                break
+            if subscribed:
+                attempt = 0  # it was up: retry quickly
+            delay = self._reconnect_delays[min(attempt, len(self._reconnect_delays) - 1)]
+            attempt += 1
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except TimeoutError:
                 pass
+
+    async def _serve(self, stop: asyncio.Event) -> bool:
+        """One connection: authenticate, subscribe, then wait for loss or stop.
+
+        Returns True once stopped; raises on connect failure, or
+        :class:`_ConnectionLost` if an established subscription drops.
+        """
+        async with aiohttp.ClientSession() as http:
+            client = HomeAssistantClient(
+                websocket_url(self.config.url), self.config.token, aiohttp_session=http
+            )
+            listener: asyncio.Task[None] | None = None
+            try:
+                async with asyncio.timeout(self.config.timeout_seconds):
+                    await client.connect()
+                    listener = asyncio.create_task(client.start_listening())
+                    self.on_connected()
+                    await client.subscribe_entities(self.on_event, self.entity_ids)
+                self._report("connection", "")
+                logger.info(
+                    "home assistant: subscribed to %d entities at %s",
+                    len(self.entity_ids),
+                    self.config.url,
+                )
+                stopped = asyncio.create_task(stop.wait())
+                try:
+                    await asyncio.wait({listener, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    stopped.cancel()
+                if stop.is_set():
+                    return True
+                cause = listener.exception() or ConnectionFailed(message="closed by server")
+                raise _ConnectionLost(cause)
+            finally:
+                self.on_disconnected()
+                await client.disconnect()
+                if listener is not None and listener.done() and not listener.cancelled():
+                    listener.exception()  # mark retrieved; reported by run()
 
     def _report(self, key: str, problem: str) -> None:
         """Log only on state changes so a down HA doesn't flood the log."""

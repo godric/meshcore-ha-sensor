@@ -162,19 +162,29 @@ priority: ~a few seconds from REQ to injected RESPONSE (command lock/airtime),
 and clients that retry the *same* timestamp are correctly dropped as replays.
 
 ### 4.1 Phase 2: Home Assistant value source (`home_assistant.py`)
-- **Pull via HA REST** (`GET /api/states/<entity_id>`, bearer long-lived token),
-  stdlib `urllib` in a worker thread — no new runtime dependency, no broker.
-  MQTT was the alternative; rejected for now (needs a broker, and telemetry is
-  request-driven anyway).
+- **Push via HA's WebSocket API** (`/api/websocket`, long-lived token) using
+  `hass-client` (Apache-2.0, `aiohttp`): one `subscribe_entities` subscription
+  for all mapped entity_ids. First event = snapshot (`a`: entity → compressed
+  state `s`/`a`); then `c` diffs (`+` changed state/**partial** attributes,
+  `-` removed attribute keys, merged into a full per-entity state) and `r`
+  removals. Chosen 2026-09-29 by the user over the earlier stdlib REST poller
+  (which needed a `poll_interval_seconds`). Rejected alternatives: the
+  `homeassistant` PyPI package (the whole server, not a client);
+  `homeassistant-api` (GPL-3.0, repo is MIT); MQTT (needs a broker).
+  `hass-client` has **no auto-reconnect**: `HomeAssistantSource.run` owns
+  connect → subscribe → wait, and reconnects with backoff (1 s … 60 s, reset once
+  subscribed).
 - **Cache, never fetch on the RF path.** `ProtocolRequestHandler` calls
   `SensorNode.telemetry_lpp` **synchronously** (`mesh_transport._on_get_telemetry`),
-  so a background `HomeAssistantPoller` (started/stopped by `SensorNode`) refreshes
-  a per-item cache every `home_assistant.poll_interval_seconds`; providers read it.
+  so a background `HomeAssistantSource` (started/stopped by `SensorNode`) keeps a
+  per-item cache current; providers read it. hass-client schedules the sync
+  callback with `loop.call_soon`, so events are applied on the loop thread.
 - **Unavailable ⇒ omit the item** (other items keep their channels, like firmware
-  omitting an absent sensor): not yet fetched, non-numeric state, unconvertible
-  unit, out of LPP range, or older than `max_age_seconds`.
-  Transport errors keep the last good value until it ages out; an explicit
-  `unavailable` drops it immediately.
+  omitting an absent sensor): not yet received, absent from the snapshot
+  (unknown entity) or removed, non-numeric state, unconvertible unit, out of LPP
+  range, or the connection has been down longer than `max_age_seconds`. While
+  subscribed, values don't age: HA pushes every change and marks dead sensors
+  `unavailable` itself.
 - Units are converted to each type's LPP unit (`UNIT_CONVERSIONS`, one table per
   type); `analog_input`/`generic_sensor` are unitless passthrough. Item `unit`
   overrides the entity's `unit_of_measurement` (required for attributes).
@@ -202,14 +212,14 @@ openhop_sensor_node/
   config.py              # Settings: YAML file (+ env overrides), data_dir resolution
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
   sensors.py             # sensor-item model + value providers (random | home_assistant)
-  home_assistant.py      # HA REST client, unit conversion, background poller + cache
+  home_assistant.py      # HA WebSocket feed (hass-client), unit conversion, cache
   telemetry.py           # GET_TELEMETRY_DATA request parse + response build
   node.py                # SensorNode orchestration (transport-neutral)
   transport.py           # MeshTransport interface + LoopbackTransport (demo/tests)
   mesh_transport.py      # CompanionRawTransport: dedicated SENSOR node via a companion
   main.py                # CLI entrypoint `openhop-sensor-node --config PATH`
 tests/                   # pytest: cayenne, sensors, telemetry, node, config, main,
-                         #   mesh_transport, home_assistant (fake HA HTTP server)
+                         #   mesh_transport, home_assistant (fake HA WebSocket server)
 scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 ```
 
@@ -244,11 +254,12 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
    must NOT produce a second response.
 
 ## 8. Conventions
-- Python ≥ 3.10, `ruff` (line-length 100), `pytest` (+ `pytest-asyncio`).
+- Python ≥ 3.14, `ruff` (line-length 100, target py314), `pytest` (+ `pytest-asyncio`).
 - Runtime deps: `openhop-core==1.1.3` (MeshCore codec: packets/crypto/identity/LPP),
-  pinned so wire formats stay what was verified on-air; `PyYAML` for config. The
-  phase-1 telemetry core (`cayenne_lpp`, `sensors`, `telemetry`) stays
-  import-light and is checked byte-for-byte against the authoritative encoder via
+  pinned so wire formats stay what was verified on-air; `PyYAML` for config;
+  `hass-client` (+ `aiohttp`) for Home Assistant. The phase-1 telemetry core
+  (`cayenne_lpp`, `sensors`, `telemetry`) stays import-light and is checked
+  byte-for-byte against the authoritative encoder via
   `scripts/check_lpp_parity.py`.
 - Do not commit `.research/` (git-ignored).
 
@@ -261,6 +272,6 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 - Same-timestamp retries are **intentionally dropped**: firmware does the same
   (`simple_sensor/SensorMesh.cpp:533`, `timestamp > from->last_timestamp`);
   answering them would weaken replay protection.
-- [x] Phase 2: HA entity mapping — REST pull + cache (§4.1), unit/fake-HA tested
-      and smoke-run through the real entrypoint.
+- [x] Phase 2: HA entity mapping — WebSocket push + cache (§4.1), unit/fake-HA
+      tested and smoke-run through the real entrypoint.
 - [ ] Run phase 2 against a live Home Assistant (real entities, token, units).

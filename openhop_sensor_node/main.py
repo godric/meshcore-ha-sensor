@@ -73,7 +73,7 @@ async def _demo_loop(node: SensorNode, stop: asyncio.Event) -> None:
                 )
         try:
             await asyncio.wait_for(stop.wait(), timeout=node.settings.poll_interval_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
 

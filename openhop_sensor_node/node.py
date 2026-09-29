@@ -3,7 +3,7 @@
 Transport-neutral: the node answers decrypted telemetry requests and samples its
 items. How requests arrive and responses leave the process is the transport's
 job (see AGENT.md §4). When any item is sourced from Home Assistant, the node
-also runs the background :class:`HomeAssistantPoller` that feeds those items.
+also runs the background :class:`HomeAssistantSource` that feeds those items.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import logging
 
 from . import cayenne_lpp, sensors, telemetry
 from .config import Settings
-from .home_assistant import HomeAssistantPoller
+from .home_assistant import HomeAssistantSource
 from .sensors import SensorItem
 from .transport import MeshTransport
 
@@ -26,19 +26,19 @@ class SensorNode:
         self,
         settings: Settings,
         transport: MeshTransport,
-        ha_poller: HomeAssistantPoller | None = None,
+        ha_source: HomeAssistantSource | None = None,
     ) -> None:
         self.settings = settings
         self.transport = transport
         uses_ha = any(
             item.get("source") == sensors.SOURCE_HOME_ASSISTANT for item in settings.items
         )
-        if uses_ha and ha_poller is None:
-            ha_poller = HomeAssistantPoller(settings.home_assistant)
-        self.ha_poller = ha_poller if uses_ha else None
+        if uses_ha and ha_source is None:
+            ha_source = HomeAssistantSource(settings.home_assistant)
+        self.ha_source = ha_source if uses_ha else None
         self_bytes = cayenne_lpp.GPS_ENTRY_SIZE if settings.location else 0
         self.items: list[SensorItem] = sensors.build_items(
-            settings.items, self.ha_poller, reserved_bytes=self_bytes
+            settings.items, self.ha_source, reserved_bytes=self_bytes
         )
         self._ha_stop = asyncio.Event()
         self._ha_task: asyncio.Task[None] | None = None
@@ -97,15 +97,14 @@ class SensorNode:
         return response
 
     async def start(self) -> None:
-        if self.ha_poller is not None:
+        if self.ha_source is not None:
             logger.info(
-                "polling Home Assistant %s every %.0fs for %s",
+                "following Home Assistant %s for %s",
                 self.settings.home_assistant.url,
-                self.settings.home_assistant.poll_interval_seconds,
-                ", ".join(self.ha_poller.entity_ids),
+                ", ".join(self.ha_source.entity_ids),
             )
             self._ha_stop.clear()
-            self._ha_task = asyncio.create_task(self.ha_poller.run(self._ha_stop))
+            self._ha_task = asyncio.create_task(self.ha_source.run(self._ha_stop))
         await self.transport.start(self)
 
     async def stop(self) -> None:

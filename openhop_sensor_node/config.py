@@ -55,11 +55,12 @@ DEFAULTS: dict[str, Any] = {
         "companion_port": DEFAULT_COMPANION_PORT,
     },
     # Only used by items with "source": "home_assistant". token = HA long-lived
-    # access token (HA profile -> Security).
+    # access token (HA profile -> Security). max_age_seconds: how long the last
+    # values are still served after the WebSocket connection to HA drops.
+    # timeout_seconds: connect + authenticate + subscribe.
     "home_assistant": {
         "url": "",
         "token": "",
-        "poll_interval_seconds": 30.0,
         "max_age_seconds": 600.0,
         "timeout_seconds": 10.0,
     },
@@ -145,7 +146,6 @@ class Settings:
                 home_assistant=HomeAssistantConfig(
                     url=str(raw["home_assistant"]["url"] or "").strip(),
                     token=str(raw["home_assistant"]["token"] or "").strip(),
-                    poll_interval_seconds=float(raw["home_assistant"]["poll_interval_seconds"]),
                     max_age_seconds=float(raw["home_assistant"]["max_age_seconds"]),
                     timeout_seconds=float(raw["home_assistant"]["timeout_seconds"]),
                 ),
@@ -291,6 +291,6 @@ def _validate_home_assistant(ha: HomeAssistantConfig) -> None:
         raise ConfigError("home_assistant.url must be an http(s):// URL")
     if not ha.token:
         raise ConfigError("home_assistant.token is required (HA long-lived access token)")
-    for key in ("poll_interval_seconds", "max_age_seconds", "timeout_seconds"):
+    for key in ("max_age_seconds", "timeout_seconds"):
         if getattr(ha, key) <= 0:
             raise ConfigError(f"home_assistant.{key} must be > 0")
