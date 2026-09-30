@@ -93,6 +93,22 @@ def test_item_without_lpp_type_rejected():
 @pytest.mark.parametrize(
     "bad",
     [
+        {**RANDOM_ITEM, "min": "abc"},
+        {**RANDOM_ITEM, "min": None},
+        {**RANDOM_ITEM, "max": float("nan")},
+        {**RANDOM_ITEM, "max": float("inf")},
+        {**RANDOM_ITEM, "min": True},
+        {**RANDOM_ITEM, "lpp_type": ["temperature"]},  # not a string
+    ],
+)
+def test_bad_random_item_rejected(bad):
+    with pytest.raises(ConfigError):
+        _load(items=[bad])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
         {"latitude": 51.5},  # longitude missing
         {"latitude": 51.5, "longitude": None},
         {"latitude": 90.5, "longitude": 0.0},

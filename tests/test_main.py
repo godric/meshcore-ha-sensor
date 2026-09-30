@@ -20,5 +20,11 @@ def test_main_exits_2_on_out_of_range_item(tmp_path):
     assert main.main(["-c", str(path)]) == 2  # CayenneLPPError path (caught in main)
 
 
+def test_main_exits_2_on_non_numeric_random_range(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(COMPANION + "items:\n  - {name: t, lpp_type: temperature, min: abc}\n")
+    assert main.main(["-c", str(path)]) == 2  # not an uncaught ValueError traceback
+
+
 def test_main_exits_2_on_missing_config(tmp_path):
     assert main.main(["--config", str(tmp_path / "missing.yaml")]) == 2

@@ -9,6 +9,7 @@ Home Assistant url/token. ``companion.host`` is required.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -238,6 +239,8 @@ def _validate_item(item: dict[str, Any]) -> None:
     source = item.get("source", "random")
     if source not in SOURCES:
         raise ConfigError(f"item {name!r}: unknown source {source!r}; valid: {list(SOURCES)}")
+    if lpp_type is not None and not isinstance(lpp_type, str):
+        raise ConfigError(f"item {name!r}: lpp_type must be a string, got {lpp_type!r}")
     if lpp_type is not None and lpp_type not in LPP_TYPES:
         raise ConfigError(
             f"item {name!r}: unknown lpp_type {lpp_type!r}; valid: {sorted(LPP_TYPES)}"
@@ -249,6 +252,9 @@ def _validate_item(item: dict[str, Any]) -> None:
     if source != SOURCE_HOME_ASSISTANT:
         if lpp_type is None:
             raise ConfigError(f"each item needs an 'lpp_type': {item!r}")
+        for key in ("min", "max"):
+            if key in item and not _is_finite_number(item[key]):
+                raise ConfigError(f"item {name!r}: {key} must be a finite number")
         return
     entity_id = item.get("entity_id")
     if not isinstance(entity_id, str) or "." not in entity_id.strip("."):
@@ -262,6 +268,12 @@ def _validate_item(item: dict[str, Any]) -> None:
     problem = unit_error(lpp_type, item.get("unit")) if lpp_type else None
     if problem:
         raise ConfigError(f"item {name!r}: {problem}")
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    )
 
 
 def _validate_home_assistant(ha: HomeAssistantConfig) -> None:
