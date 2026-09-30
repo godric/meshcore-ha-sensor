@@ -6,7 +6,7 @@ Each item has a ``source``: ``random`` (phase 1; uniform in ``[min, max]``) or
 value; that item is then omitted from the telemetry response.
 
 MeshCore telemetry convention: channel 1 (``TELEM_CHANNEL_SELF``) is the node's
-own battery voltage; sensor items go on channels 2..255 (item key ``channel``,
+own entry (here its GPS location); sensor items go on channels 2..255 (item key ``channel``,
 default 2). Like firmware, one channel bundles several readings (a BME280 puts
 temperature, humidity, pressure and altitude on one channel,
 EnvironmentSensorManager.cpp:283-288). Unlike firmware, readings of the same
@@ -38,7 +38,7 @@ SOURCE_HOME_ASSISTANT = "home_assistant"
 SOURCES = (SOURCE_RANDOM, SOURCE_HOME_ASSISTANT)
 
 # Channel range for configured items (channel 1 is reserved for the node's own
-# battery voltage / self-telemetry; the LPP channel field is one byte).
+# self-telemetry, its GPS location; the LPP channel field is one byte).
 FIRST_ITEM_CHANNEL = 2
 MAX_ITEM_CHANNEL = 0xFF
 DEFAULT_ITEM_CHANNEL = FIRST_ITEM_CHANNEL

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline check: build the sensor node from a config (default config.example.yaml)
 and print the decoded CayenneLPP telemetry a full-permission request would get.
-No companion radio needed; Home Assistant items show up once HA is reachable.
+No companion radio is contacted, and neither is Home Assistant: HA items have no
+value yet, so they are left out of the output.
 """
 
 from __future__ import annotations

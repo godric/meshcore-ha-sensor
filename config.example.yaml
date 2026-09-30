@@ -9,7 +9,8 @@ node_name: openhop-sensor
 # Relative to this file; unset = this file's directory.
 # data_dir: data
 
-# Fixed private-key seed (64 hex chars) for a stable node address. Empty = generate once.
+# Fixed private-key seed (64 hex chars, or a 128-hex expanded key) for a stable node
+# address. Empty = generate once.
 identity_key: ""
 
 # Node location in degrees; set both or neither. Sent as GPS on telemetry channel 1.

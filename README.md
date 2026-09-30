@@ -85,7 +85,7 @@ items:
 |---|---|---|
 | `node_name` | `"openhop-sensor"` | Name in the node's advert. |
 | `data_dir` | config file's directory | Where the generated identity is stored. Relative paths are relative to the config file. |
-| `identity_key` | `""` | Node private-key seed, 64 hex chars. Empty = generate once (see below). |
+| `identity_key` | `""` | Node private-key seed, 64 hex chars (or a 128-hex expanded key). Empty = generate once (see below). |
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
 | `advert_interval_seconds` | `3600` | How often the SENSOR advert is flooded. |
