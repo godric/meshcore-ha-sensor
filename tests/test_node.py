@@ -2,10 +2,10 @@
 
 import pytest
 
-from openhop_sensor_node import cayenne_lpp as lpp
-from openhop_sensor_node import telemetry
-from openhop_sensor_node.config import Settings
-from openhop_sensor_node.node import SensorNode
+from meshcore_ha_sensor import cayenne_lpp as lpp
+from meshcore_ha_sensor import telemetry
+from meshcore_ha_sensor.config import Settings
+from meshcore_ha_sensor.node import SensorNode
 
 ITEMS = [
     {"name": "temperature", "lpp_type": "temperature", "min": 20.0, "max": 20.0},

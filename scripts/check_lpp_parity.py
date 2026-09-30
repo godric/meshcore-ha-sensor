@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove our CayenneLPP encoder is byte-identical to openHop's authoritative
+"""Prove our CayenneLPP encoder is byte-identical to the openhop_core library's
 encoder (openhop_core/protocol/cayenne_lpp.py).
 
 Requires the unpacked reference at .research/ohc113 (run scripts/fetch-research.sh).
@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from openhop_sensor_node import cayenne_lpp as mine
+from meshcore_ha_sensor import cayenne_lpp as mine
 
 CORE_PATH = (
     Path(__file__).resolve().parents[1] / ".research/ohc113/openhop_core/protocol/cayenne_lpp.py"

@@ -1,4 +1,4 @@
-# openHop Virtual Sensor Node
+# MeshCore HA Sensor
 
 A standalone app that puts a **dedicated MeshCore sensor node** on the mesh — a
 distinct node (its own name/identity, advertised as node type *Sensor*) that
@@ -43,7 +43,7 @@ replies) and uses the companion only as a raw radio over its TCP frame interface
 ```bash
 python3.14 -m venv .venv && .venv/bin/pip install .   # needs Python ≥ 3.14
 cp config.example.yaml config.yaml   # then edit it
-.venv/bin/openhop-sensor-node --config config.yaml
+.venv/bin/meshcore-ha-sensor --config config.yaml
 ```
 
 `--config` defaults to `config.yaml` in the current directory. A missing or
@@ -84,7 +84,7 @@ items:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `node_name` | `"openhop-sensor"` | Name in the node's advert. |
+| `node_name` | `"ha-sensor"` | Name in the node's advert. |
 | `data_dir` | config file's directory | Where the generated identity is stored. Relative paths are relative to the config file. |
 | `identity_key` | `""` | Node private-key seed, 64 hex chars (or a 128-hex expanded key). Empty = generate once (see below). |
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
@@ -163,7 +163,7 @@ Each item is one telemetry reading.
 
 ### LPP types
 
-The CayenneLPP types MeshCore firmware encodes (`openhop_sensor_node/cayenne_lpp.py`,
+The CayenneLPP types MeshCore firmware encodes (`meshcore_ha_sensor/cayenne_lpp.py`,
 matching `LPPDataHelpers.h`). The type decides the unit the app displays; HA
 values are converted into it from any accepted unit.
 
@@ -241,7 +241,6 @@ make test        # unit tests
 make lint        # ruff
 make smoke       # print the telemetry config.example.yaml would serve (no radio)
 make run         # run with ./config.yaml (CONFIG=path to override)
-make build       # build the wheel
 ```
 
 ## License

@@ -1,4 +1,4 @@
-# AGENT.md — openHop Virtual Sensor Node
+# AGENT.md — MeshCore HA Sensor
 
 > Living design + working notes for this repository. **Keep this file updated**
 > as decisions change. It is the single source of truth for architecture,
@@ -26,7 +26,11 @@ History: this started as an openHop Repeater plugin riding the Repeater's
 companion frame server. On 2026-09-29 the user cut it over to a standalone app
 (YAML config, stock companion), because stock companion firmware exposes the same
 raw frames (§3.4). Plugin packaging, the Docker Repeater harness, and
-`$OPENHOP_PLUGIN_DATA` are gone; `openhop_core` stays as the codec library.
+`$OPENHOP_PLUGIN_DATA` are gone; `openhop_core` stays as the codec library (a
+plain pip dependency; no openHop Repeater involved). Then renamed from
+`openhop_sensor_node` to `meshcore_ha_sensor` (CLI `meshcore-ha-sensor`) and made
+a private app: `pyproject.toml` is only for installing deps + the CLI, with
+`Private :: Do Not Upload`; no wheel/publish target.
 
 ## 2. Ground-truth sources
 
@@ -85,7 +89,7 @@ Re-clone: see `scripts/fetch-research.sh`.
   _f32(_f32(4.2)*_f32(100)) = 419.99998 -> 419` (0x01A3), NOT 420. The
   authoritative encoder is `ohc113/openhop_core/protocol/cayenne_lpp.py`
   (mirrors electroniccats/CayenneLPP; types/mults in `LPPDataHelpers.h` under
-  `MeshCore/src/helpers/sensors/`). Our `openhop_sensor_node/cayenne_lpp.py`
+  `MeshCore/src/helpers/sensors/`). Our `meshcore_ha_sensor/cayenne_lpp.py`
   reproduces it byte-for-byte for the six supported types — proven across a
   value sweep by `scripts/check_lpp_parity.py`. `current` is **signed**; we
   **reject** out-of-range values instead of the firmware's silent low-byte wrap.
@@ -236,8 +240,8 @@ and clients that retry the *same* timestamp are correctly dropped as replays.
 
 ```
 config.example.yaml      # commented example config (drift-checked against DEFAULTS)
-pyproject.toml           # setuptools; console script `openhop-sensor-node`
-openhop_sensor_node/
+pyproject.toml           # private app (Do Not Upload); console script `meshcore-ha-sensor`
+meshcore_ha_sensor/
   config.py              # Settings: YAML file (+ env overrides), data_dir resolution
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
   sensors.py             # sensor-item model + value providers (random | home_assistant)
@@ -245,14 +249,14 @@ openhop_sensor_node/
   telemetry.py           # telemetry LPP body (self GPS + items, permission-gated)
   node.py                # SensorNode: items, HA source, telemetry_lpp()
   mesh_transport.py      # CompanionRawTransport: dedicated SENSOR node via a companion
-  main.py                # CLI entrypoint `openhop-sensor-node --config PATH`
+  main.py                # CLI entrypoint `meshcore-ha-sensor --config PATH`
 tests/                   # pytest: cayenne, sensors, telemetry, node, config, main,
                          #   mesh_transport, home_assistant (fake HA WebSocket server)
 scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
 ```
 
 ## 6. Config + running locally
-- `openhop-sensor-node --config PATH` (default `./config.yaml`). Missing/invalid
+- `meshcore-ha-sensor --config PATH` (default `./config.yaml`). Missing/invalid
   config → exit 2 with `configuration error: …`.
 - `data_dir` (the generated identity) defaults to the config file's directory;
   a relative `data_dir` resolves against it, never the cwd.

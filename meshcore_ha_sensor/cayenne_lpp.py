@@ -1,6 +1,6 @@
 """Dependency-free CayenneLPP telemetry encoder/decoder.
 
-Byte-compatible with openHop's authoritative encoder
+Byte-compatible with the ``openhop_core`` library's encoder
 (`openhop_core/protocol/cayenne_lpp.py`), which itself reproduces MeshCore's
 vendored electroniccats/CayenneLPP library. The scaling is done in **single
 precision float**, applied to the value and the multiplier, then **truncated
@@ -8,7 +8,7 @@ toward zero** — e.g. `4.2 V -> _f32(_f32(4.2) * _f32(100)) = 419.99998 -> 419`
 (0x01A3). This float rounding is reproduced here so encoded bytes match the
 firmware/core exactly for in-range values. Values are MSB-first (big-endian).
 
-Types: the six openHop's encoder defines (temperature … power) are verified
+Types: the six that encoder defines (temperature … power) are verified
 byte-for-byte against `openhop_core/protocol/cayenne_lpp.py:15-36` by
 `scripts/check_lpp_parity.py`. The rest are further standard CayenneLPP types
 MeshCore firmware defines (`MeshCore/src/helpers/sensors/LPPDataHelpers.h:5-60`,
@@ -88,7 +88,7 @@ def _f32(value: float) -> float:
 
 
 def encode_item(channel: int, lpp_type: str, value: float) -> bytes:
-    """Encode one CayenneLPP entry, byte-identical to openHop/firmware.
+    """Encode one CayenneLPP entry, byte-identical to openhop_core/firmware.
 
     Raises ``CayenneLPPError`` if the scaled value does not fit the type's
     range, rather than emitting the firmware's silent low-byte wrap.

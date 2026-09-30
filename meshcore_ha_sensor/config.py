@@ -30,7 +30,7 @@ ITEM_KEYS = (
 )
 
 DEFAULTS: dict[str, Any] = {
-    "node_name": "openhop-sensor",
+    "node_name": "ha-sensor",
     # Where the generated sensor identity is kept. Relative
     # paths resolve against the config file's directory; unset = that directory.
     "data_dir": None,

@@ -1,11 +1,10 @@
-# openHop Virtual Sensor Node — dev tasks.
+# MeshCore HA Sensor — dev tasks.
 #
-#   make venv          create .venv and install dev deps (editable)
+#   make venv          create .venv and install the app + dev deps (editable)
 #   make test          run the unit tests
 #   make lint          ruff check
 #   make smoke         print the telemetry config.example.yaml would serve, no radio
 #   make run           run the node with ./config.yaml (CONFIG=path to override)
-#   make build         build the wheel into dist/
 #   make research      (re)clone protocol ground-truth into .research/
 
 PY ?= python3
@@ -13,7 +12,7 @@ VENV ?= .venv
 BIN := $(VENV)/bin
 CONFIG ?= config.yaml
 
-.PHONY: venv test lint smoke run build research clean
+.PHONY: venv test lint smoke run research clean
 
 venv:
 	$(PY) -m venv $(VENV)
@@ -24,18 +23,13 @@ test: venv
 	$(BIN)/pytest
 
 lint: venv
-	$(BIN)/ruff check openhop_sensor_node tests scripts
+	$(BIN)/ruff check meshcore_ha_sensor tests scripts
 
 smoke: venv
 	$(BIN)/python scripts/smoke.py
 
 run: venv
-	$(BIN)/openhop-sensor-node --config $(CONFIG)
-
-build: venv
-	$(BIN)/pip install -U build
-	$(BIN)/python -m build --wheel
-	@ls -1 dist/*.whl
+	$(BIN)/meshcore-ha-sensor --config $(CONFIG)
 
 research:
 	bash scripts/fetch-research.sh

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from openhop_sensor_node.config import DEFAULTS, CompanionConfig, ConfigError, Settings
+from meshcore_ha_sensor.config import DEFAULTS, CompanionConfig, ConfigError, Settings
 
 RANDOM_ITEM = {"name": "r", "lpp_type": "temperature", "min": 0, "max": 1}
 # The smallest valid config: a companion to talk through and one item to report.
@@ -19,7 +19,7 @@ def _load(**config) -> Settings:
 
 def test_defaults_apply_to_a_minimal_config():
     s = Settings.load(MINIMAL)
-    assert s.node_name == "openhop-sensor"
+    assert s.node_name == "ha-sensor"
     assert s.telemetry_permissions == 7
     assert s.companion == CompanionConfig(host="127.0.0.1", port=5000)  # stock firmware port
     assert s.data_dir is None

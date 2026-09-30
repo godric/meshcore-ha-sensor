@@ -1,6 +1,6 @@
 """Entrypoint: configuration problems stop the app with exit code 2."""
 
-from openhop_sensor_node import main
+from meshcore_ha_sensor import main
 
 COMPANION = "companion: {host: 127.0.0.1}\n"
 ITEM = "items:\n  - {name: t, lpp_type: temperature, min: 20, max: 21}\n"

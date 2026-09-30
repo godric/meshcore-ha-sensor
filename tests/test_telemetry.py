@@ -2,8 +2,8 @@
 
 import pytest
 
-from openhop_sensor_node import cayenne_lpp as lpp
-from openhop_sensor_node import telemetry
+from meshcore_ha_sensor import cayenne_lpp as lpp
+from meshcore_ha_sensor import telemetry
 
 LONDON = (51.5074, -0.1278)
 ALL = telemetry.TELEM_PERM_BASE | telemetry.TELEM_PERM_LOCATION | telemetry.TELEM_PERM_ENVIRONMENT

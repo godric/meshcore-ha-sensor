@@ -1,13 +1,13 @@
 """CayenneLPP encoder/decoder tests.
 
-Wire vectors are byte-identical to openHop's authoritative encoder
+Wire vectors are byte-identical to the openhop_core library's encoder
 (openhop_core/protocol/cayenne_lpp.py), which mirrors MeshCore firmware. See
 scripts/check_lpp_parity.py for the full cross-check against that module.
 """
 
 import pytest
 
-from openhop_sensor_node import cayenne_lpp as lpp
+from meshcore_ha_sensor import cayenne_lpp as lpp
 
 
 def test_temperature_vectors():

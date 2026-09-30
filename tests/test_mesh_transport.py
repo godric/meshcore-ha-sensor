@@ -47,10 +47,10 @@ from openhop_core.protocol.packet import Packet
 from openhop_core.protocol.packet_builder import PacketBuilder
 from openhop_core.protocol.utils import parse_advert_payload
 
-from openhop_sensor_node import cayenne_lpp, main, mesh_transport
-from openhop_sensor_node.config import ConfigError, Settings
-from openhop_sensor_node.mesh_transport import CompanionRawTransport, MeshProtocolError
-from openhop_sensor_node.node import SensorNode
+from meshcore_ha_sensor import cayenne_lpp, main, mesh_transport
+from meshcore_ha_sensor.config import ConfigError, Settings
+from meshcore_ha_sensor.mesh_transport import CompanionRawTransport, MeshProtocolError
+from meshcore_ha_sensor.node import SensorNode
 
 ITEMS = [
     {"name": "temperature", "lpp_type": "temperature", "min": 20.0, "max": 20.0},

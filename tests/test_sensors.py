@@ -2,8 +2,8 @@
 
 import pytest
 
-from openhop_sensor_node import sensors
-from openhop_sensor_node.cayenne_lpp import MAX_TELEMETRY_LPP_BYTES, CayenneLPPError
+from meshcore_ha_sensor import sensors
+from meshcore_ha_sensor.cayenne_lpp import MAX_TELEMETRY_LPP_BYTES, CayenneLPPError
 
 
 def test_channel_defaults_to_two_and_bundles_readings():

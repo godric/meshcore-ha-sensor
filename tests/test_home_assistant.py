@@ -11,10 +11,10 @@ import contextlib
 import pytest
 from aiohttp import web
 
-from openhop_sensor_node import cayenne_lpp as lpp
-from openhop_sensor_node.config import Settings
-from openhop_sensor_node.home_assistant import HomeAssistantConfig, HomeAssistantSource
-from openhop_sensor_node.node import SensorNode
+from meshcore_ha_sensor import cayenne_lpp as lpp
+from meshcore_ha_sensor.config import Settings
+from meshcore_ha_sensor.home_assistant import HomeAssistantConfig, HomeAssistantSource
+from meshcore_ha_sensor.node import SensorNode
 
 TOKEN = "test-token"
 HA_VERSION = "2026.9.4"

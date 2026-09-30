@@ -1,4 +1,4 @@
-"""Command-line entrypoint: ``openhop-sensor-node [--config PATH]``.
+"""Command-line entrypoint: ``meshcore-ha-sensor [--config PATH]``.
 
 Loads the YAML config, builds the dedicated sensor node (items sourced from
 random ranges or Home Assistant entities), and serves it on the mesh as a
@@ -19,7 +19,7 @@ from .config import DEFAULT_CONFIG_PATH, ConfigError, Settings
 from .mesh_transport import CompanionRawTransport
 from .node import SensorNode
 
-logger = logging.getLogger("openhop_sensor_node")
+logger = logging.getLogger("meshcore_ha_sensor")
 
 
 def _configure_logging(level: str) -> None:
@@ -78,7 +78,7 @@ async def _async_main(config_path: Path) -> int:
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="openhop-sensor-node",
+        prog="meshcore-ha-sensor",
         description="Dedicated MeshCore sensor node served through a companion radio.",
     )
     parser.add_argument(
@@ -97,7 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return asyncio.run(_async_main(args.config))
     except (ConfigError, cayenne_lpp.CayenneLPPError) as exc:
-        logging.getLogger("openhop_sensor_node").error("configuration error: %s", exc)
+        logging.getLogger("meshcore_ha_sensor").error("configuration error: %s", exc)
         return 2
 
 

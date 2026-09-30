@@ -10,9 +10,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from openhop_sensor_node import cayenne_lpp
-from openhop_sensor_node.config import Settings
-from openhop_sensor_node.node import SensorNode
+from meshcore_ha_sensor import cayenne_lpp
+from meshcore_ha_sensor.config import Settings
+from meshcore_ha_sensor.node import SensorNode
 
 
 def main() -> int:

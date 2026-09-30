@@ -1,16 +1,16 @@
+# A standalone app, not a library: installed only to get its dependencies and the
+# `meshcore-ha-sensor` command (locally with `make venv`, or in the Docker image).
+# "Private :: Do Not Upload" makes PyPI reject any accidental upload.
+
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "openhop-sensor-node"
+name = "meshcore-ha-sensor"
 version = "0.5.0"
-description = "Standalone dedicated MeshCore sensor node serving CayenneLPP telemetry from random or Home Assistant values through a MeshCore companion's TCP interface."
-readme = "README.md"
 requires-python = ">=3.14"
-license = { text = "MIT" }
-authors = [{ name = "OpenHop Community" }]
-keywords = ["meshcore", "lora", "sensor", "telemetry", "cayennelpp", "home-assistant"]
+classifiers = ["Private :: Do Not Upload"]
 # openhop_core is the MeshCore codec (packets, crypto, identity, CayenneLPP) used by
 # the mesh transport. Pinned so wire formats stay byte-identical to what was
 # verified on-air.
@@ -25,11 +25,10 @@ dev = [
 ]
 
 [project.scripts]
-openhop-sensor-node = "openhop_sensor_node.main:main"
+meshcore-ha-sensor = "meshcore_ha_sensor.main:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["openhop_sensor_node*"]
+[tool.setuptools]
+packages = ["meshcore_ha_sensor"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
