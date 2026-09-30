@@ -29,6 +29,7 @@ from openhop_core.companion.constants import (
     PUSH_CODE_NEW_ADVERT,
     RESP_CODE_CONTACT,
     RESP_CODE_CONTACTS_START,
+    RESP_CODE_CURR_TIME,
     RESP_CODE_END_OF_CONTACTS,
     RESP_CODE_ERR,
     RESP_CODE_OK,
@@ -371,6 +372,36 @@ async def test_frame_loop_answers_stored_contacts_and_pushed_adverts(tmp_path):
         assert await _until(lambda: len(bridge.injected) >= 3)
         plaintext = _decrypt_response(bridge.injected[-1], sensor_pub, newcomer)
         assert struct.unpack("<I", plaintext[:4])[0] == ts
+    finally:
+        await transport.stop()
+        await bridge.close()
+
+
+async def test_idle_heartbeats_do_not_desync_the_next_reply(tmp_path, caplog):
+    # openHop's frame server sends RESP_CODE_CURR_TIME every 15 s while idle
+    # (openhop_core frame_server/transport.py). Hours of them must not be taken
+    # for the reply to the next CMD_SEND_RAW_PACKET.
+    stored = LocalIdentity()
+    bridge = _FakeBridge(contacts=[stored.get_public_key()])
+    await bridge.start()
+    transport = CompanionRawTransport(
+        host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="s",
+        advert_interval_seconds=3600.0, response_delay_seconds=0.0,
+        reconnect_delays=(0.01,),
+    )
+    await transport.start(
+        SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
+    )
+    try:
+        assert await _until(lambda: len(bridge.injected) >= 1)  # connected, advert sent
+        for _ in range(10):  # ~2.5 idle minutes of heartbeats
+            await bridge.push(bytes([RESP_CODE_CURR_TIME]) + struct.pack("<I", int(time.time())))
+        sensor_pub = bytes.fromhex(transport.public_key_hex)
+        await bridge.push_raw(_telemetry_req(stored, sensor_pub, int(time.time())))
+        # The reply's OK was matched to it (not lost among heartbeats) ...
+        assert await _until(lambda: "answered telemetry REQ" in caplog.text)
+        await asyncio.sleep(0.1)
+        assert bridge.connections == 1  # ... and the connection was never dropped
     finally:
         await transport.stop()
         await bridge.close()

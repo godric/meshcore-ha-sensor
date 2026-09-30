@@ -46,6 +46,7 @@ from openhop_core.companion.constants import (
     PUSH_CODE_NEW_ADVERT,
     RESP_CODE_CONTACT,
     RESP_CODE_CONTACTS_START,
+    RESP_CODE_CURR_TIME,
     RESP_CODE_END_OF_CONTACTS,
     RESP_CODE_ERR,
     RESP_CODE_OK,
@@ -571,6 +572,11 @@ class CompanionRawTransport:
                         logger.warning("RX backlog full; dropping OTA packet")
                 else:
                     self._on_push(code, payload)
+                continue
+            if code == RESP_CODE_CURR_TIME:
+                # openHop's frame server sends this every 15 s while idle as a
+                # heartbeat (openhop_core frame_server/transport.py); we never send
+                # CMD_GET_DEVICE_TIME, so it is never a reply to our commands.
                 continue
             await self._resp_queue.put(payload)
 
