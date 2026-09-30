@@ -12,6 +12,7 @@ The on-air loop (real modem RF) is out of scope here — see AGENT.md §4.
 
 import asyncio
 import contextlib
+import logging
 import os
 import struct
 import time
@@ -389,6 +390,7 @@ async def test_idle_heartbeats_do_not_desync_the_next_reply(tmp_path, caplog):
         advert_interval_seconds=3600.0, response_delay_seconds=0.0,
         reconnect_delays=(0.01,),
     )
+    caplog.set_level(logging.INFO, logger="meshcore_ha_sensor")
     await transport.start(
         SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
     )
