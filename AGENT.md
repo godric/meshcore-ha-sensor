@@ -240,6 +240,8 @@ and clients that retry the *same* timestamp are correctly dropped as replays.
 
 ```
 config.example.yaml      # commented example config (drift-checked against DEFAULTS)
+Dockerfile               # python:3.14-slim, venv copied from a build stage, uid 1000, /config volume
+compose.yaml             # ./config -> /config, HOME_ASSISTANT_TOKEN passthrough
 pyproject.toml           # private app (Do Not Upload); console script `meshcore-ha-sensor`
 meshcore_ha_sensor/
   config.py              # Settings: YAML file (+ env overrides), data_dir resolution

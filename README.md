@@ -233,6 +233,30 @@ If HA becomes unreachable, the node keeps serving the last values until that
 limit and reconnects on its own (backoff 1 s up to 60 s). After reconnecting it
 starts again from HA's current states.
 
+## Docker
+
+```bash
+mkdir config && cp config.example.yaml config/config.yaml   # then edit it
+docker compose up -d --build
+docker compose logs -f
+```
+
+The image (`Dockerfile`, Python 3.14 slim) runs `meshcore-ha-sensor --config
+/config/config.yaml` as uid/gid 1000. `compose.yaml` mounts `./config` at
+`/config`. That folder holds your `config.yaml` and the generated
+`sensor_identity.hex`, so keep it to keep the node's mesh address. It must be
+writable by uid 1000; if it isn't, the app stops with a `configuration error`
+saying so. Either `chown 1000:1000 config` or set `user:` in `compose.yaml`.
+
+- The companion and Home Assistant are reached over the network. Use their LAN
+  addresses in the config; `localhost` means the container itself.
+- To keep the Home Assistant token out of `config.yaml`, put
+  `HOME_ASSISTANT_TOKEN=…` in a `.env` file next to `compose.yaml`.
+- `docker compose stop` sends SIGTERM; the node disconnects cleanly and exits 0.
+
+Without compose: `docker build -t meshcore-ha-sensor .` then
+`docker run -d --restart unless-stopped -v "$PWD/config:/config" meshcore-ha-sensor`.
+
 ## Develop & test
 
 ```bash

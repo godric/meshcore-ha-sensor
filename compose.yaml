@@ -1,0 +1,17 @@
+# MeshCore HA Sensor — run with:  docker compose up -d --build
+# Put your config at ./config/config.yaml (start from config.example.yaml).
+# The generated identity (sensor_identity.hex) is written next to it, so keep
+# ./config across upgrades to keep the node's mesh address.
+services:
+  meshcore-ha-sensor:
+    build: .
+    image: meshcore-ha-sensor
+    restart: unless-stopped
+    # The container runs as uid/gid 1000; match the owner of ./config if yours differs.
+    # user: "1000:1000"
+    volumes:
+      - ./config:/config
+    environment:
+      # Optional: keep the Home Assistant token out of config.yaml by setting it
+      # in the shell or in a .env file next to this compose.yaml.
+      - HOME_ASSISTANT_TOKEN

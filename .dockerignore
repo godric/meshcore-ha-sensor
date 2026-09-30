@@ -1,0 +1,5 @@
+# Only pyproject.toml and the package are needed to build the image.
+*
+!pyproject.toml
+!meshcore_ha_sensor/
+meshcore_ha_sensor/__pycache__/

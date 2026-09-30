@@ -5,6 +5,7 @@
 #   make lint          ruff check
 #   make smoke         print the telemetry config.example.yaml would serve, no radio
 #   make run           run the node with ./config.yaml (CONFIG=path to override)
+#   make docker        build the Docker image meshcore-ha-sensor
 #   make research      (re)clone protocol ground-truth into .research/
 
 PY ?= python3
@@ -12,7 +13,7 @@ VENV ?= .venv
 BIN := $(VENV)/bin
 CONFIG ?= config.yaml
 
-.PHONY: venv test lint smoke run research clean
+.PHONY: venv test lint smoke run docker research clean
 
 venv:
 	$(PY) -m venv $(VENV)
@@ -30,6 +31,9 @@ smoke: venv
 
 run: venv
 	$(BIN)/meshcore-ha-sensor --config $(CONFIG)
+
+docker:
+	docker build -t meshcore-ha-sensor .
 
 research:
 	bash scripts/fetch-research.sh
