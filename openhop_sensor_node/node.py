@@ -68,11 +68,22 @@ class SensorNode:
             )
             self._ha_stop.clear()
             self._ha_task = asyncio.create_task(self.ha_source.run(self._ha_stop))
+            self._ha_task.add_done_callback(self._on_ha_done)
+
+    def _on_ha_done(self, task: asyncio.Task[None]) -> None:
+        """``run`` retries every failure itself; ending on its own is a bug to surface."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Home Assistant feed crashed, its items will drop out: %r", exc)
+        elif not self._ha_stop.is_set():
+            logger.error("Home Assistant feed stopped unexpectedly, its items will drop out")
 
     async def stop(self) -> None:
         if self._ha_task is not None:
             self._ha_stop.set()
             self._ha_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._ha_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._ha_task  # a crash was already logged by _on_ha_done
             self._ha_task = None

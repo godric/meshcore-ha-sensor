@@ -33,7 +33,7 @@ from typing import Any
 
 import aiohttp
 from hass_client import HomeAssistantClient
-from hass_client.exceptions import BaseHassClientError, ConnectionFailed
+from hass_client.exceptions import ConnectionFailed
 
 from .cayenne_lpp import LPP_TYPES, CayenneLPPError, encode_item
 
@@ -243,10 +243,6 @@ class _ConnectionLost(Exception):
         self.cause = cause
 
 
-# Failures to reach, authenticate with, or subscribe to HA. All are retried.
-_CONNECTION_ERRORS = (BaseHassClientError, aiohttp.ClientError, OSError, TimeoutError)
-
-
 def _describe(exc: BaseException) -> str:
     text = str(exc).strip()
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
@@ -395,7 +391,9 @@ class HomeAssistantSource:
             except _ConnectionLost as lost:
                 subscribed = True
                 self._report("connection", f"connection lost: {_describe(lost.cause)}")
-            except _CONNECTION_ERRORS as exc:
+            except Exception as exc:  # noqa: BLE001 - any failure to connect is retried
+                # hass-client/aiohttp raise more than their own error types here
+                # (e.g. WSMessageTypeError, a TypeError, when HA closes mid-handshake).
                 if isinstance(exc, TimeoutError):
                     detail = f"no answer within {self.config.timeout_seconds:g}s"
                 else:

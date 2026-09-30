@@ -240,6 +240,18 @@ async def test_connection_closed_while_subscribing_is_retried(ha):
         await until(lambda: temp() is not None)
 
 
+async def test_unexpected_handshake_failure_is_retried(ha):
+    # Closing before auth makes aiohttp raise a TypeError subclass, not a ClientError.
+    await ha.set("sensor.outside", "21.5", unit="°C")
+    ha.fault = "close_before_auth"
+    source = _source(ha)
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    async with running(source):
+        await until(lambda: ha.connections >= 3)  # keeps retrying, doesn't give up
+        ha.fault = None
+        await until(lambda: temp() is not None)
+
+
 # -------------------------------------------------------------- state handling
 
 
@@ -380,6 +392,25 @@ async def _decoded_when(node: SensorNode, condition) -> list[dict]:
 
     await until(ready)
     return decoded
+
+
+async def test_node_reports_a_crashed_feed_and_still_stops_cleanly(caplog):
+    class Crashing(HomeAssistantSource):
+        async def run(self, stop):
+            raise RuntimeError("boom")
+
+    settings = Settings.load(
+        {
+            "companion": {"host": "127.0.0.1"},
+            "home_assistant": {"url": "http://ha.invalid:8123", "token": TOKEN},
+            "items": [{"name": "t", "source": "home_assistant", "entity_id": "sensor.t"}],
+        }
+    )
+    node = SensorNode(settings, ha_source=Crashing(settings.home_assistant))
+    await node.start()
+    await until(lambda: "feed crashed" in caplog.text)
+    await node.stop()  # must not re-raise the crash at shutdown
+
 
 
 async def test_node_serves_ha_values_and_omits_missing_items(ha):
