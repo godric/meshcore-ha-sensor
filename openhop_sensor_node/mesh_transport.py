@@ -77,7 +77,9 @@ IDENTITY_FILE = "sensor_identity.hex"
 # A REQ only carries a 1-byte sender hash, resolved against the peers the
 # companion told us about. Bounded; the least recently heard are forgotten.
 MAX_KNOWN_SENDERS = 1024
-_BACKOFF = [1, 2, 4, 8, 15, 30]
+# Delay before each companion reconnect attempt; the last one repeats. Starts
+# over once a connection worked (handshake + contacts loaded).
+RECONNECT_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 RX_QUEUE_MAX = 256  # bounded inbound OTA backlog
 
 
@@ -121,6 +123,7 @@ class CompanionRawTransport:
         advert_interval_seconds: float = 3600.0,
         response_delay_seconds: float = 0.5,
         priority: int = 0,
+        reconnect_delays: tuple[float, ...] = RECONNECT_DELAYS,
     ) -> None:
         self._host = host
         self._port = port
@@ -131,6 +134,8 @@ class CompanionRawTransport:
         self._advert_interval = advert_interval_seconds
         self._response_delay = response_delay_seconds
         self._priority = priority
+        self._reconnect_delays = reconnect_delays
+        self._established = False  # the current connection finished its setup
 
         self._local = self._load_or_create_identity()
         self.our_hash = self._local.get_public_key()[0]
@@ -483,19 +488,21 @@ class CompanionRawTransport:
     async def _run(self) -> None:
         index = 0
         while not self._stop.is_set():
+            self._established = False
             try:
                 await self._connect_and_serve()
-                index = 0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - any connection error -> reconnect
                 logger.warning("companion connection lost: %s", exc)
             if self._stop.is_set():
                 break
-            delay = _BACKOFF[min(index, len(_BACKOFF) - 1)]
+            if self._established:
+                index = 0  # it worked: start over from the shortest delay
+            delay = self._reconnect_delays[min(index, len(self._reconnect_delays) - 1)]
             index += 1
             logger.info("reconnecting to %s:%s in %ss", self._host, self._port, delay)
-            with contextlib.suppress(asyncio.TimeoutError):
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=delay)
 
     async def _connect_and_serve(self) -> None:
@@ -518,6 +525,7 @@ class CompanionRawTransport:
             # wait in the bounded RX queue.
             count = await self._load_contacts()
             logger.info("loaded %d contact(s) from the companion", count)
+            self._established = True
             self._rx_worker = asyncio.create_task(self._rx_worker_loop(), name="mesh-rx")
             advert_task = asyncio.create_task(self._advert_loop(), name="mesh-advert")
             stop_task = asyncio.create_task(self._stop.wait())

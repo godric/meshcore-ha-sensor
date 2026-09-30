@@ -276,6 +276,10 @@ class _FakeBridge:
         self._writer.write(data)
         await self._writer.drain()
 
+    def drop(self) -> None:
+        """Close the current client connection (companion rebooting)."""
+        self._writer.close()
+
     async def close(self) -> None:
         if self._server is not None:
             self._server.close()
@@ -373,6 +377,28 @@ async def test_protocol_error_closes_the_connection_before_reconnecting(tmp_path
         await bridge.send_bytes(b"\x00")  # not a frame prefix -> protocol error
         assert await _until(lambda: bridge.eofs >= 1, timeout=0.5)
         assert bridge.connections == 1  # closed during the backoff, not replaced
+    finally:
+        await transport.stop()
+        await bridge.close()
+
+
+async def test_reconnect_delay_resets_after_a_working_connection(tmp_path):
+    # Short first delay, long second one: once a connection worked, every loss
+    # must restart from the first delay instead of climbing towards the maximum.
+    bridge = _FakeBridge()
+    await bridge.start()
+    transport = CompanionRawTransport(
+        host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="s",
+        advert_interval_seconds=3600.0, response_delay_seconds=0.0,
+        reconnect_delays=(0.01, 30.0),
+    )
+    await transport.start(
+        SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
+    )
+    try:
+        for expected in (1, 2, 3):
+            assert await _until(lambda n=expected: len(bridge.injected) >= n)  # up + advert
+            bridge.drop()
     finally:
         await transport.stop()
         await bridge.close()
