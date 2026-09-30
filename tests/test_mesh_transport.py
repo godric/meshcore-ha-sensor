@@ -222,6 +222,8 @@ class _FakeBridge:
         self._server = None
         self._writer = None
         self.port = 0
+        self.connections = 0
+        self.eofs = 0  # connections the client closed
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -229,6 +231,7 @@ class _FakeBridge:
 
     async def _handle(self, reader, writer) -> None:
         self._writer = writer
+        self.connections += 1
         try:
             while True:
                 prefix = await reader.readexactly(1)
@@ -237,7 +240,9 @@ class _FakeBridge:
                 ln = struct.unpack("<H", await reader.readexactly(2))[0]
                 payload = await reader.readexactly(ln)
                 await self._on_cmd(payload, writer)
-        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+        except asyncio.IncompleteReadError:
+            self.eofs += 1
+        except (ConnectionError, asyncio.CancelledError):
             return
 
     async def _on_cmd(self, payload: bytes, writer) -> None:
@@ -265,6 +270,11 @@ class _FakeBridge:
 
     async def push_raw(self, raw: bytes, snr: int = 10, rssi: int = -50) -> None:
         await self.push(bytes([PUSH_CODE_LOG_RX_DATA, snr & 0xFF, rssi & 0xFF]) + raw)
+
+    async def send_bytes(self, data: bytes) -> None:
+        """Write unframed bytes (e.g. garbage) to the current client."""
+        self._writer.write(data)
+        await self._writer.drain()
 
     async def close(self) -> None:
         if self._server is not None:
@@ -341,6 +351,28 @@ async def test_frame_loop_survives_inject_err(tmp_path):
         assert await _until(lambda: len(bridge.injected) >= 1)  # advert attempted, got ERR
         await asyncio.sleep(0.15)  # loop keeps running despite ERR
         assert len(bridge.injected) >= 2  # retried on the next interval
+    finally:
+        await transport.stop()
+        await bridge.close()
+
+
+async def test_protocol_error_closes_the_connection_before_reconnecting(tmp_path):
+    # The stock companion takes one TCP client: a broken connection must be
+    # closed right away, not left open while we back off and reconnect.
+    bridge = _FakeBridge()
+    await bridge.start()
+    transport = CompanionRawTransport(
+        host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="s",
+        advert_interval_seconds=3600.0, response_delay_seconds=0.0,
+    )
+    await transport.start(
+        SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
+    )
+    try:
+        assert await _until(lambda: len(bridge.injected) >= 1)  # connected and serving
+        await bridge.send_bytes(b"\x00")  # not a frame prefix -> protocol error
+        assert await _until(lambda: bridge.eofs >= 1, timeout=0.5)
+        assert bridge.connections == 1  # closed during the backoff, not replaced
     finally:
         await transport.stop()
         await bridge.close()

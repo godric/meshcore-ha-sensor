@@ -532,11 +532,12 @@ class CompanionRawTransport:
                         raise exc
                     raise MeshProtocolError("mesh worker exited unexpectedly")
         finally:
-            for task in (advert_task, stop_task, self._rx_worker, self._reader_task):
-                if task is not None:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+            # Cancel everything, then collect results without re-raising: a worker
+            # that already failed must not skip closing this connection's socket.
+            tasks = [t for t in (advert_task, stop_task, self._rx_worker, self._reader_task) if t]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             self._rx_worker = None
             self._reader_task = None
             self._close_writer()
