@@ -428,7 +428,14 @@ class HomeAssistantSource:
                     await client.connect()
                     listener = asyncio.create_task(client.start_listening())
                     self.on_connected()
-                    await client.subscribe_entities(self.on_event, self.entity_ids)
+                    try:
+                        await client.subscribe_entities(self.on_event, self.entity_ids)
+                    except asyncio.CancelledError:
+                        # hass-client cancels pending commands when the socket
+                        # closes; only our own cancellation (stop, timeout) is real.
+                        if asyncio.current_task().cancelling():
+                            raise
+                        raise ConnectionFailed(message="closed while subscribing") from None
                 self._report("connection", "")
                 logger.info(
                     "home assistant: subscribed to %d entities at %s",

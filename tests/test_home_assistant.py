@@ -28,11 +28,18 @@ def compressed(state, unit: str | None = None, **attributes) -> dict:
 
 
 class FakeHA:
-    """HA's WebSocket API: auth, ``subscribe_entities`` snapshot, pushed events."""
+    """HA's WebSocket API: auth, ``subscribe_entities`` snapshot, pushed events.
+
+    ``fault`` makes every connection misbehave: ``"close_on_subscribe"`` closes
+    the socket when the subscription is requested (HA restarting mid-setup),
+    ``"close_before_auth"`` closes it before the auth handshake.
+    """
 
     def __init__(self) -> None:
         self.states: dict[str, dict] = {}
         self.token = TOKEN
+        self.fault: str | None = None
+        self.connections = 0
         self.auth_attempts = 0
         self._subs: list[tuple[web.WebSocketResponse, int, list[str]]] = []
 
@@ -50,6 +57,10 @@ class FakeHA:
     async def _handle(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        self.connections += 1
+        if self.fault == "close_before_auth":
+            await ws.close()
+            return ws
         await ws.send_json({"type": "auth_required", "ha_version": HA_VERSION})
         auth = await ws.receive_json()
         self.auth_attempts += 1
@@ -61,6 +72,9 @@ class FakeHA:
         try:
             async for msg in ws:
                 cmd = msg.json()
+                if self.fault == "close_on_subscribe" and cmd["type"] == "subscribe_entities":
+                    await ws.close()
+                    break
                 await ws.send_json(
                     {"id": cmd["id"], "type": "result", "success": True, "result": None}
                 )
@@ -213,6 +227,17 @@ async def test_reconnect_resumes_with_current_state(ha):
         await ha.drop()
         await until(lambda: temp()[1] == pytest.approx(25.0))
         assert source.live
+
+
+async def test_connection_closed_while_subscribing_is_retried(ha):
+    await ha.set("sensor.outside", "21.5", unit="°C")
+    ha.fault = "close_on_subscribe"
+    source = _source(ha)
+    temp = source.bind(name="t", lpp_type="temperature", channel=2, entity_id="sensor.outside")
+    async with running(source):
+        await until(lambda: ha.auth_attempts >= 3)  # keeps retrying, doesn't give up
+        ha.fault = None
+        await until(lambda: temp() is not None)
 
 
 # -------------------------------------------------------------- state handling
