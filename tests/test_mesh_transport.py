@@ -12,6 +12,7 @@ The on-air loop (real modem RF) is out of scope here — see AGENT.md §4.
 
 import asyncio
 import contextlib
+import os
 import struct
 import time
 
@@ -462,6 +463,18 @@ def test_invalid_identity_file_refuses_to_rotate(tmp_path):
     with pytest.raises(ConfigError):
         CompanionRawTransport(host="x", port=0, data_dir=str(tmp_path), node_name="s")
     assert key.read_text() == "not-a-valid-seed"  # never silently overwritten
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_unwritable_data_dir_is_a_config_error(tmp_path):
+    # e.g. a Docker bind mount not owned by the container user
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(mode=0o500)
+    try:
+        with pytest.raises(ConfigError, match="cannot write"):
+            CompanionRawTransport(host="x", port=0, data_dir=str(data_dir), node_name="s")
+    finally:
+        data_dir.chmod(0o700)
 
 
 def test_identity_loose_permissions_tightened(tmp_path):

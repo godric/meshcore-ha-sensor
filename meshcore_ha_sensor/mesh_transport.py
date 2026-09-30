@@ -176,7 +176,14 @@ class CompanionRawTransport:
             return LocalIdentity(seed)
         local = LocalIdentity()
         if path:
-            self._write_seed(path, local.get_signing_key_bytes())
+            try:
+                self._write_seed(path, local.get_signing_key_bytes())
+            except OSError as exc:
+                raise ConfigError(
+                    f"cannot write the sensor identity to {path}: {exc.strerror or exc}. "
+                    "Make data_dir writable by this user (in Docker: the /config "
+                    "volume, uid 1000), or set identity_key."
+                ) from exc
             logger.info("generated new sensor identity -> %s", path)
         return local
 
