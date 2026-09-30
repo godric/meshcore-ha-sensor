@@ -2,9 +2,9 @@
 
 The app holds its OWN sensor keypair and uses a MeshCore companion's TCP frame
 interface (stock ``companion_radio`` WiFi firmware) purely as a radio:
-- inbound OTA arrives as ``PUSH_CODE_LOG_RX_DATA`` (0x88) frames — we parse each
-  packet, learn sender pubkeys from ADVERTs, and answer ``GET_TELEMETRY_DATA``
-  REQs addressed to our hash;
+- inbound OTA arrives as ``PUSH_CODE_LOG_RX_DATA`` (0x88) frames — we answer
+  ``GET_TELEMETRY_DATA`` REQs addressed to our hash from senders the companion
+  knows (see below); other packets, raw adverts included, are ignored;
 - outbound packets (our SENSOR self-adverts and telemetry RESPONSEs) are injected
   verbatim via ``CMD_SEND_RAW_PACKET`` (65), which needs a recent firmware.
 
@@ -46,7 +46,6 @@ from openhop_core.companion.constants import (
     PUSH_CODE_NEW_ADVERT,
     RESP_CODE_CONTACT,
     RESP_CODE_CONTACTS_START,
-    RESP_CODE_CURR_TIME,
     RESP_CODE_END_OF_CONTACTS,
     RESP_CODE_ERR,
     RESP_CODE_OK,
@@ -101,11 +100,6 @@ class SensorClient:
         self.out_path = b""
         self.out_path_len = -1
         self.last_timestamp = 0  # replay watermark (handler updates it)
-
-    def is_guest(self) -> bool:
-        # Base telemetry only unless the request's permission mask grants more;
-        # the node also intersects with its configured ceiling.
-        return False
 
 
 class CompanionRawTransport:
@@ -571,8 +565,6 @@ class CompanionRawTransport:
                 else:
                     self._on_push(code, payload)
                 continue
-            if code == RESP_CODE_CURR_TIME:
-                continue  # heartbeat, not a command response
             await self._resp_queue.put(payload)
 
     async def _rx_worker_loop(self) -> None:
