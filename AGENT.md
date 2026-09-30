@@ -256,6 +256,8 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
   config → exit 2 with `configuration error: …`.
 - `data_dir` (the generated identity) defaults to the config file's directory;
   a relative `data_dir` resolves against it, never the cwd.
+- Unknown keys are a `ConfigError` (top level, `companion`, `home_assistant`,
+  items: `config.ITEM_KEYS`), so typos and pre-0.5 keys are never silently ignored.
 - Required: `companion.host` (port defaults to `5000`) and at least one item.
   There is no demo/offline mode (removed 2026-09-29 by the user, with the
   `LoopbackTransport`, the plaintext request path and `poll_interval_seconds`):

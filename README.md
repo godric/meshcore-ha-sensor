@@ -53,7 +53,8 @@ service, point a systemd unit (or similar) at the same command.
 
 ## Configuration
 
-Config is a YAML file. Omitted keys take their defaults. See
+Config is a YAML file. Omitted keys take their defaults; unknown keys (typos, or
+keys from an older version such as `transport`) are rejected. See
 [`config.example.yaml`](config.example.yaml) for a commented starting point.
 Example:
 

@@ -44,6 +44,21 @@ def test_bad_companion_port_rejected(port):
         _load(companion={"host": "h", "port": port})
 
 
+@pytest.mark.parametrize(
+    ("config", "key"),
+    [
+        ({"transport": {"mode": "none"}}, "transport"),  # pre-0.5 block
+        ({"poll_interval_seconds": 10}, "poll_interval_seconds"),  # removed
+        ({"companion": {"host": "h", "prot": 5000}}, "prot"),
+        ({"home_assistant": {"max_age": 60}}, "max_age"),
+        ({"items": [{**RANDOM_ITEM, "chanel": 3}]}, "chanel"),
+    ],
+)
+def test_unknown_keys_rejected(config, key):
+    with pytest.raises(ConfigError, match=key):
+        _load(**config)
+
+
 def test_config_file_and_env_precedence(tmp_path, monkeypatch):
     path = tmp_path / "config.yaml"
     path.write_text(

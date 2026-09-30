@@ -1,6 +1,6 @@
 # openHop Virtual Sensor Node — example configuration.
 # Copy to config.yaml and edit:  cp config.example.yaml config.yaml
-# Omitted keys take their defaults (see README.md).
+# Omitted keys take their defaults; unknown keys are rejected (see README.md).
 
 # Name in the node's advert.
 node_name: openhop-sensor

@@ -24,6 +24,10 @@ from .sensors import SOURCE_HOME_ASSISTANT, SOURCES, item_channel
 DEFAULT_CONFIG_PATH = "config.yaml"
 # Stock MeshCore companion firmware's TCP_PORT (examples/companion_radio/main.cpp).
 DEFAULT_COMPANION_PORT = 5000
+# Keys an item may have (the source decides which of them apply).
+ITEM_KEYS = (
+    "name", "source", "lpp_type", "channel", "min", "max", "entity_id", "attribute", "unit",
+)
 
 DEFAULTS: dict[str, Any] = {
     "node_name": "openhop-sensor",
@@ -116,12 +120,14 @@ class Settings:
         ``base_dir`` anchors a relative ``data_dir`` and is the default data
         directory; with neither, nothing is persisted (fresh identity each run).
         """
+        _reject_unknown_keys("config", config, DEFAULTS)
         raw = dict(DEFAULTS)
         raw.update(config)
         for block in ("companion", "home_assistant"):
             value = raw.get(block)
             if not isinstance(value, dict):
                 raise ConfigError(f"{block} must be a mapping")
+            _reject_unknown_keys(block, value, DEFAULTS[block])
             raw[block] = {**DEFAULTS[block], **value}
         _apply_env_overrides(raw)
         try:
@@ -149,6 +155,13 @@ class Settings:
             raise ConfigError(f"invalid configuration: {exc}") from exc
         _validate(settings)
         return settings
+
+
+def _reject_unknown_keys(where: str, given: dict[str, Any], known: Any) -> None:
+    """A typo or a key from an older version must not be silently ignored."""
+    unknown = sorted(str(key) for key in given if key not in known)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key(s) {unknown}; valid: {sorted(known)}")
 
 
 def _optional_float(value: Any) -> float | None:
@@ -237,6 +250,7 @@ def _validate_item(item: dict[str, Any]) -> None:
     lpp_type = item.get("lpp_type") or None
     name = item.get("name") or item.get("entity_id") or lpp_type
     source = item.get("source", "random")
+    _reject_unknown_keys(f"item {name!r}", item, ITEM_KEYS)
     if source not in SOURCES:
         raise ConfigError(f"item {name!r}: unknown source {source!r}; valid: {list(SOURCES)}")
     if lpp_type is not None and not isinstance(lpp_type, str):
