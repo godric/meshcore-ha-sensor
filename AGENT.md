@@ -141,6 +141,19 @@ Re-clone: see `scripts/fetch-research.sh`.
   `PUSH_CODE_TELEMETRY_RESPONSE` = 0x8B) only **query others**; there is no
   command to *serve* your own telemetry, and SELF_INFO hard-codes
   `ADV_TYPE_CHAT` (`:1053`). Hence §4.
+- **Path hash size** (bits 6-7 of `path_len`; 1/2/3 bytes each repeater appends,
+  `Mesh.cpp:338-350`). The originator picks it: own floods use
+  `_prefs.path_hash_mode + 1` (`SensorMesh.cpp:827,905`), replies mirror the
+  request (`sendFlood(..., packet->getPathHashSize())`, `SensorMesh.cpp:475-478`).
+  We set our SENSOR advert's size from config `path_hash_mode` (default 0);
+  `openhop_core` mirrors the request's size on replies (`protocol_request.py:335-392`).
+  Stock `CMD_SEND_RAW_PACKET` sends verbatim. An **openHop** companion re-parses
+  the bytes (losing `_path_hash_mode_applied`, `packet.py:282-286`) and its
+  dispatcher re-applies the Repeater's `mesh.path_hash_mode` to every 0-hop flood
+  (`dispatcher.py:742-753`), so behind openHop the Repeater's setting wins for
+  adverts *and* replies.
+- **openHop idle heartbeat:** its frame server sends `RESP_CODE_CURR_TIME` every
+  15 s while idle (`frame_server/transport.py:164-187`); the reader drops it.
 
 ## 4. Architecture
 

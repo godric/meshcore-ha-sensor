@@ -38,6 +38,7 @@ def _build_transport(settings: Settings) -> CompanionRawTransport:
         node_name=settings.node_name,
         location=settings.location,
         advert_interval_seconds=settings.advert_interval_seconds,
+        path_hash_mode=settings.path_hash_mode,
     )
 
 

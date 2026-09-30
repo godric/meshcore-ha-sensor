@@ -43,6 +43,10 @@ DEFAULTS: dict[str, Any] = {
     "longitude": None,
     "telemetry_permissions": 7,
     "advert_interval_seconds": 3600.0,
+    # Bytes each repeater adds to the path of this node's SENSOR advert as it
+    # floods: 0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes (MeshCore path_hash_mode).
+    # Replies always use the requester's size, like firmware.
+    "path_hash_mode": 0,
     # The MeshCore companion (WiFi/TCP firmware) used as the radio. host is required.
     "companion": {"host": "", "port": DEFAULT_COMPANION_PORT},
     # Only used by items with "source": "home_assistant". token = HA long-lived
@@ -79,6 +83,7 @@ class Settings:
     longitude: float | None
     telemetry_permissions: int
     advert_interval_seconds: float
+    path_hash_mode: int
     companion: CompanionConfig
     home_assistant: HomeAssistantConfig
     items: list[dict[str, Any]]
@@ -139,6 +144,7 @@ class Settings:
                 longitude=_optional_float(raw.get("longitude")),
                 telemetry_permissions=int(raw["telemetry_permissions"]),
                 advert_interval_seconds=float(raw["advert_interval_seconds"]),
+                path_hash_mode=_parse_path_hash_mode(raw["path_hash_mode"]),
                 companion=_parse_companion(raw["companion"]),
                 home_assistant=HomeAssistantConfig(
                     url=str(raw["home_assistant"]["url"] or "").strip(),
@@ -194,6 +200,14 @@ def _parse_companion(raw: dict[str, Any]) -> CompanionConfig:
     return CompanionConfig(host=host, port=port)
 
 
+def _parse_path_hash_mode(value: Any) -> int:
+    if isinstance(value, bool) or value not in (0, 1, 2):
+        raise ConfigError(
+            f"path_hash_mode must be 0 (1-byte), 1 (2-byte) or 2 (3-byte), got {value!r}"
+        )
+    return int(value)
+
+
 def _apply_env_overrides(raw: dict[str, Any]) -> None:
     scalar_keys = {
         "node_name": str,
@@ -201,6 +215,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> None:
         "longitude": float,
         "telemetry_permissions": int,
         "advert_interval_seconds": float,
+        "path_hash_mode": int,
         "log_level": str,
     }
     for key, caster in scalar_keys.items():

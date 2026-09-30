@@ -116,6 +116,7 @@ class CompanionRawTransport:
         node_name: str,
         location: tuple[float, float] | None = None,
         advert_interval_seconds: float = 3600.0,
+        path_hash_mode: int = 0,
         response_delay_seconds: float = 0.5,
         priority: int = 0,
         reconnect_delays: tuple[float, ...] = RECONNECT_DELAYS,
@@ -127,6 +128,7 @@ class CompanionRawTransport:
         self._node_name = node_name
         self._location = location
         self._advert_interval = advert_interval_seconds
+        self._path_hash_mode = path_hash_mode
         self._response_delay = response_delay_seconds
         self._priority = priority
         self._reconnect_delays = reconnect_delays
@@ -363,7 +365,13 @@ class CompanionRawTransport:
         return None
 
     def build_advert(self) -> bytes:
-        """Serialize a SENSOR self-advert (testable; no I/O)."""
+        """Serialize a SENSOR self-advert (testable; no I/O).
+
+        Flooded with the configured path hash size, like firmware's
+        ``sendFlood(advert, ..., path_hash_mode + 1)``. Stock companions send it
+        verbatim; an openHop companion re-applies its Repeater's
+        ``mesh.path_hash_mode`` to injected 0-hop floods.
+        """
         flags = ADVERT_FLAG_IS_SENSOR | ADVERT_FLAG_HAS_NAME
         latitude, longitude = self._location or (0.0, 0.0)
         if self._location is not None:
@@ -376,6 +384,7 @@ class CompanionRawTransport:
             flags=flags,
             route_type="flood",
         )
+        adv.apply_path_hash_mode(self._path_hash_mode)
         return bytes(adv.write_to())
 
     # ------------------------------------------------------------------ framing

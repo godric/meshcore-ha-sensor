@@ -212,6 +212,22 @@ def test_own_advert_is_not_a_sender(tmp_path):
     assert own not in transport._clients
 
 
+@pytest.mark.parametrize(("mode", "hash_bytes"), [(0, 1), (1, 2), (2, 3)])
+def test_advert_floods_with_the_configured_path_hash_size(tmp_path, mode, hash_bytes):
+    settings = Settings.load(
+        {
+            "companion": {"host": "127.0.0.1"},
+            "data_dir": str(tmp_path),
+            "path_hash_mode": mode,
+            "items": ITEMS,
+        }
+    )
+    pkt = Packet()
+    pkt.read_from(main._build_transport(settings).build_advert())
+    assert pkt.get_path_hash_count() == 0  # freshly originated
+    assert pkt.get_path_hash_size() == hash_bytes  # bytes each repeater will append
+
+
 def test_build_advert_is_sensor_type(tmp_path):
     transport = _make(tmp_path)
     pkt = Packet()

@@ -90,14 +90,20 @@ items:
 | `latitude`, `longitude` | `null` | Node location in degrees (see below). Set both or neither. |
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
 | `advert_interval_seconds` | `3600` | How often the SENSOR advert is flooded. |
+| `path_hash_mode` | `0` | Bytes each repeater adds to the SENSOR advert's path as it floods: `0` = 1, `1` = 2, `2` = 3 (MeshCore's `path_hash_mode`; match your mesh). Telemetry replies always use the requester's size, like firmware. |
 | `companion` | see below | The companion radio the node talks through. `host` is required. |
 | `home_assistant` | see below | HA connection; only needed if an item uses it. |
 | `items` | required | The readings the node serves, at least one (see [Items](#items)). |
 | `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 
 Environment variables named after a key in upper case (`NODE_NAME`, `LATITUDE`,
-`LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`, `LOG_LEVEL`)
-override the config file.
+`LONGITUDE`, `TELEMETRY_PERMISSIONS`, `ADVERT_INTERVAL_SECONDS`, `PATH_HASH_MODE`,
+`LOG_LEVEL`) override the config file.
+
+**`path_hash_mode`** behind an openHop companion: openHop re-applies its own
+Repeater's `mesh.path_hash_mode` to every freshly originated flood it is handed,
+so there the Repeater's setting wins, for adverts and replies alike. A stock
+companion sends the packets exactly as built.
 
 **`identity_key`** — the sensor node's own private-key seed. Leave empty to
 auto-generate once and persist it at `<data_dir>/sensor_identity.hex` (mode

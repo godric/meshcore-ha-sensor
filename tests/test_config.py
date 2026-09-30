@@ -44,6 +44,18 @@ def test_bad_companion_port_rejected(port):
         _load(companion={"host": "h", "port": port})
 
 
+@pytest.mark.parametrize("value", [3, -1, True, "1", 1.5])
+def test_bad_path_hash_mode_rejected(value):
+    with pytest.raises(ConfigError, match="path_hash_mode"):
+        _load(path_hash_mode=value)
+
+
+def test_path_hash_mode_from_env_overrides_file(monkeypatch):
+    monkeypatch.setenv("PATH_HASH_MODE", "2")
+    assert _load(path_hash_mode=1).path_hash_mode == 2
+
+
+
 @pytest.mark.parametrize(
     ("config", "key"),
     [
