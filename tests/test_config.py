@@ -80,9 +80,19 @@ def test_missing_config_file_rejected(tmp_path):
         Settings.from_file(tmp_path / "nope.yaml")
 
 
-def test_invalid_advert_interval_rejected():
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_bad_durations_rejected(value):
     with pytest.raises(ConfigError):
-        _load(advert_interval_seconds=0)
+        _load(advert_interval_seconds=value)
+    for key in ("max_age_seconds", "timeout_seconds"):
+        with pytest.raises(ConfigError):
+            _load(items=[HA_ITEM], home_assistant={**HA_BLOCK, key: value})
+
+
+def test_nan_duration_from_env_rejected(monkeypatch):
+    monkeypatch.setenv("ADVERT_INTERVAL_SECONDS", "nan")
+    with pytest.raises(ConfigError):
+        _load()
 
 
 def test_item_without_lpp_type_rejected():

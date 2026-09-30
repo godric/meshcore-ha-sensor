@@ -204,8 +204,8 @@ def _apply_env_overrides(raw: dict[str, Any]) -> None:
 
 
 def _validate(settings: Settings) -> None:
-    if settings.advert_interval_seconds <= 0:
-        raise ConfigError("advert_interval_seconds must be > 0")
+    if not _is_positive_duration(settings.advert_interval_seconds):
+        raise ConfigError("advert_interval_seconds must be a finite number > 0")
     if not 0 <= settings.telemetry_permissions <= 0xFF:
         raise ConfigError("telemetry_permissions must be 0..255")
     if settings.identity_key:
@@ -282,5 +282,9 @@ def _validate_home_assistant(ha: HomeAssistantConfig) -> None:
     if not ha.token:
         raise ConfigError("home_assistant.token is required (HA long-lived access token)")
     for key in ("max_age_seconds", "timeout_seconds"):
-        if getattr(ha, key) <= 0:
-            raise ConfigError(f"home_assistant.{key} must be > 0")
+        if not _is_positive_duration(getattr(ha, key)):
+            raise ConfigError(f"home_assistant.{key} must be a finite number > 0")
+
+
+def _is_positive_duration(value: float) -> bool:
+    return math.isfinite(value) and value > 0
