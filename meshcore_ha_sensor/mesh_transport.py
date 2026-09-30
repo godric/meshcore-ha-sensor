@@ -117,6 +117,7 @@ class CompanionRawTransport:
         location: tuple[float, float] | None = None,
         advert_interval_seconds: float = 3600.0,
         path_hash_mode: int = 0,
+        allowed_requesters: tuple[bytes, ...] = (),
         response_delay_seconds: float = 0.5,
         priority: int = 0,
         reconnect_delays: tuple[float, ...] = RECONNECT_DELAYS,
@@ -141,6 +142,12 @@ class CompanionRawTransport:
         self._clients: dict[bytes, SensorClient] = {}
         self._by_hash: dict[int, list[bytes]] = {}
         self._contacts_full_reported = False
+        # Non-empty: answer only these keys (known up front, so no advert or
+        # companion contact is needed). Empty: anyone the companion tells us about.
+        self._allowlist = tuple(allowed_requesters)
+        for pubkey in self._allowlist:
+            self._clients[pubkey] = SensorClient(pubkey)
+            self._by_hash.setdefault(pubkey[0], []).append(pubkey)
 
         self._node: SensorNode | None = None
         self._handler: ProtocolRequestHandler | None = None
@@ -262,6 +269,8 @@ class CompanionRawTransport:
 
         Returns True if it was not known before.
         """
+        if self._allowlist:
+            return False  # only the configured requesters are answered
         if len(pubkey) != PUB_KEY_SIZE or pubkey[0] in (0x00, 0xFF):
             return False
         if pubkey == self._local.get_public_key():
@@ -532,10 +541,16 @@ class CompanionRawTransport:
                 expected={RESP_CODE_SELF_INFO},
             )
             logger.info("connected to companion %s:%s", self._host, self._port)
-            # Know the stored requesters before answering: REQs received meanwhile
-            # wait in the bounded RX queue.
-            count = await self._load_contacts()
-            logger.info("loaded %d contact(s) from the companion", count)
+            if self._allowlist:
+                logger.info(
+                    "answering only %d allowed requester(s); companion contacts not used",
+                    len(self._allowlist),
+                )
+            else:
+                # Know the stored requesters before answering: REQs received
+                # meanwhile wait in the bounded RX queue.
+                count = await self._load_contacts()
+                logger.info("loaded %d contact(s) from the companion", count)
             self._established = True
             self._rx_worker = asyncio.create_task(self._rx_worker_loop(), name="mesh-rx")
             advert_task = asyncio.create_task(self._advert_loop(), name="mesh-advert")

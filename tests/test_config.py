@@ -44,6 +44,27 @@ def test_bad_companion_port_rejected(port):
         _load(companion={"host": "h", "port": port})
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ab" * 32,  # a single key, not a list
+        ["ab" * 31],  # too short
+        ["zz" * 32],  # not hex
+        [12345],  # unquoted number
+    ],
+)
+def test_bad_allowed_requesters_rejected(value):
+    with pytest.raises(ConfigError, match="allowed_requesters"):
+        _load(allowed_requesters=value)
+
+
+def test_allowed_requesters_parsed_and_deduplicated():
+    key = "Ab" * 32
+    assert _load(allowed_requesters=[key, key.lower()]).allowed_requesters == (
+        bytes.fromhex(key),
+    )
+
+
 @pytest.mark.parametrize("value", [3, -1, True, "1", 1.5])
 def test_bad_path_hash_mode_rejected(value):
     with pytest.raises(ConfigError, match="path_hash_mode"):

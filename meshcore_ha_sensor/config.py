@@ -47,6 +47,9 @@ DEFAULTS: dict[str, Any] = {
     # floods: 0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes (MeshCore path_hash_mode).
     # Replies always use the requester's size, like firmware.
     "path_hash_mode": 0,
+    # Public keys (64 hex chars each) allowed to request telemetry. Empty = any
+    # node the companion knows (public).
+    "allowed_requesters": [],
     # The MeshCore companion (WiFi/TCP firmware) used as the radio. host is required.
     "companion": {"host": "", "port": DEFAULT_COMPANION_PORT},
     # Only used by items with "source": "home_assistant". token = HA long-lived
@@ -84,6 +87,7 @@ class Settings:
     telemetry_permissions: int
     advert_interval_seconds: float
     path_hash_mode: int
+    allowed_requesters: tuple[bytes, ...]
     companion: CompanionConfig
     home_assistant: HomeAssistantConfig
     items: list[dict[str, Any]]
@@ -145,6 +149,7 @@ class Settings:
                 telemetry_permissions=int(raw["telemetry_permissions"]),
                 advert_interval_seconds=float(raw["advert_interval_seconds"]),
                 path_hash_mode=_parse_path_hash_mode(raw["path_hash_mode"]),
+                allowed_requesters=_parse_allowed_requesters(raw["allowed_requesters"]),
                 companion=_parse_companion(raw["companion"]),
                 home_assistant=HomeAssistantConfig(
                     url=str(raw["home_assistant"]["url"] or "").strip(),
@@ -206,6 +211,29 @@ def _parse_path_hash_mode(value: Any) -> int:
             f"path_hash_mode must be 0 (1-byte), 1 (2-byte) or 2 (3-byte), got {value!r}"
         )
     return int(value)
+
+
+def _parse_allowed_requesters(value: Any) -> tuple[bytes, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ConfigError("allowed_requesters must be a list of public keys")
+    keys: dict[bytes, None] = {}  # ordered, de-duplicated
+    for entry in value:
+        if not isinstance(entry, str):
+            raise ConfigError(
+                f"allowed_requesters: {entry!r} must be a quoted 64-hex-character public key"
+            )
+        try:
+            key = bytes.fromhex(entry.strip())
+        except ValueError:
+            key = b""
+        if len(key) != 32:
+            raise ConfigError(
+                f"allowed_requesters: {entry!r} is not a public key (64 hex characters)"
+            )
+        keys[key] = None
+    return tuple(keys)
 
 
 def _apply_env_overrides(raw: dict[str, Any]) -> None:

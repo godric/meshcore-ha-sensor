@@ -26,6 +26,12 @@ advert_interval_seconds: 3600
 # Bytes each repeater adds to the advert's path: 0 = 1, 1 = 2, 2 = 3 (match your mesh).
 path_hash_mode: 0
 
+# Who may request telemetry: public keys (64 hex chars, quoted). Empty = anyone
+# the companion knows (public).
+allowed_requesters: []
+# allowed_requesters:
+#   - "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 # The MeshCore companion (companion_radio WiFi/TCP firmware) used as the radio.
 companion:
   # Required: the companion's IP address or hostname.

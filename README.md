@@ -91,6 +91,7 @@ items:
 | `telemetry_permissions` | `7` | Most this node reveals to any requester, as bits: `0x01` base, `0x02` location, `0x04` items. A request gets its own mask AND this. |
 | `advert_interval_seconds` | `3600` | How often the SENSOR advert is flooded. |
 | `path_hash_mode` | `0` | Bytes each repeater adds to the SENSOR advert's path as it floods: `0` = 1, `1` = 2, `2` = 3 (MeshCore's `path_hash_mode`; match your mesh). Telemetry replies always use the requester's size, like firmware. |
+| `allowed_requesters` | `[]` | Public keys (64 hex chars, quoted) allowed to request telemetry. Empty = public (see below). |
 | `companion` | see below | The companion radio the node talks through. `host` is required. |
 | `home_assistant` | see below | HA connection; only needed if an item uses it. |
 | `items` | required | The readings the node serves, at least one (see [Items](#items)). |
@@ -117,16 +118,26 @@ firmware `addGPS`, altitude `0`) for requesters with the location bit. There is
 no battery reading: a virtual node has no battery, so a base-only request gets
 an empty response.
 
-**Requesters must be known to the companion.** A telemetry request carries only
-a 1-byte sender hash, so the node answers only senders whose signed advert the
-companion has heard. On connect it loads the companion's stored contacts. After
-that, the companion reports every verified advert it hears, including ones it
-does not store (auto-add off for that node type, hop limit, or a full table).
-Senders learned that way are kept in memory only (up to 1024, least recently
-heard dropped). After a restart they must advertise again unless the companion
-stored them. The app logs a warning if the companion reports its contact table
-full. Replay watermarks are kept in memory, as MeshCore's own sensor firmware
-does.
+**Who gets answered** is set by `allowed_requesters`:
+
+- **A list of public keys: only those nodes are answered.** Each is the full
+  64-hex-character key, e.g. from the MeshCore app's contact details or a shared
+  contact link, quoted in YAML. Their keys are known up front, so they don't need to
+  have advertised or to be the companion's contacts; anyone else is ignored, even
+  a node the companion knows. This is the sensor's whitelist (MeshCore firmware
+  sensors answer only their access list).
+- **Empty (default): public.** Anyone the companion knows is answered. A telemetry
+  request carries only a 1-byte sender hash, so the node can only answer senders
+  whose signed advert the companion has heard. On connect it loads the companion's
+  stored contacts. After that, the companion reports every verified advert it
+  hears, including ones it does not store (auto-add off for that node type, hop
+  limit, or a full table). Senders learned that way are kept in memory only (up to
+  1024, least recently heard dropped); after a restart they must advertise again
+  unless the companion stored them. The app logs a warning if the companion reports
+  its contact table full.
+
+Either way, `telemetry_permissions` caps what any requester gets, and replay
+watermarks are kept in memory, as MeshCore's own sensor firmware does.
 
 ### `companion`
 

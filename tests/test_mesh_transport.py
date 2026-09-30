@@ -205,6 +205,38 @@ def test_peer_table_forgets_least_recently_heard(tmp_path, monkeypatch):
     assert set(transport._clients) == {old.get_public_key(), new.get_public_key()}
 
 
+def _make_allowlisted(tmp_path, allowed: list[LocalIdentity]) -> CompanionRawTransport:
+    settings = Settings.load(
+        {
+            "companion": {"host": "127.0.0.1"},
+            "data_dir": str(tmp_path),
+            "allowed_requesters": [i.get_public_key().hex() for i in allowed],
+            "items": ITEMS,
+        }
+    )
+    transport = main._build_transport(settings)
+    transport._setup(SensorNode(settings))
+    return transport
+
+
+async def test_allowlisted_requester_is_answered_without_any_advert(tmp_path):
+    friend = LocalIdentity()
+    transport = _make_allowlisted(tmp_path, [friend])
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    ts = int(time.time())
+    reply = await transport._handle_raw(_telemetry_req(friend, sensor_pub, ts))
+    assert reply is not None
+    assert struct.unpack("<I", _decrypt_response(reply, sensor_pub, friend)[:4])[0] == ts
+
+
+async def test_unlisted_requester_is_refused_even_when_heard(tmp_path):
+    friend, stranger = LocalIdentity(), LocalIdentity()
+    transport = _make_allowlisted(tmp_path, [friend])
+    _heard(transport, stranger)  # the companion verified and pushed its advert
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    assert await transport._handle_raw(_telemetry_req(stranger, sensor_pub, int(time.time()))) is None
+
+
 def test_own_advert_is_not_a_sender(tmp_path):
     transport = _make(tmp_path)
     own = bytes.fromhex(transport.public_key_hex)

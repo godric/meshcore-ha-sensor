@@ -172,6 +172,16 @@ Re-clone: see `scripts/fetch-research.sh`.
   are **ignored** (unverified). The companion's settings are never changed; a
   full table is logged once (`PUSH_CODE_CONTACTS_FULL`). Consequence: peers the
   companion did not store must re-advertise after an app restart.
+- **Access control: `allowed_requesters`** (user request 2026-09-30). Non-empty =
+  whitelist: those full 32-byte public keys are seeded as clients at startup
+  (never evicted), companion contacts/pushes are ignored and `CMD_GET_CONTACTS`
+  is skipped. So listed nodes are answered without ever advertising; others are
+  refused even if heard. Empty = public (the companion-contacts behaviour above).
+  Firmware parity: `simple_sensor` answers `GET_TELEMETRY_DATA` only for ACL
+  members (`onPeerDataRecv` resolves the sender via `searchPeersByHash` over the
+  ACL, `SensorMesh.cpp:483-534`); ACL entries come from admin-password login or
+  CLI. We have no login/roles: a listed key gets telemetry up to
+  `telemetry_permissions`; no per-key permission masks.
 - **Replay watermarks are memory-only**, matching firmware: `ClientACL::save`
   persists pubkey/permissions/sync_since/path/secret but not `last_timestamp`
   (`src/helpers/ClientACL.cpp:66-72`). A replayed REQ can be answered once after
