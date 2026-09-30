@@ -41,9 +41,9 @@ replies) and uses the companion only as a raw radio over its TCP frame interface
 ## Install & run
 
 ```bash
-python3.14 -m venv .venv && .venv/bin/pip install .   # needs Python ≥ 3.14
+uv sync                              # Python 3.14 + locked deps into .venv (installs uv's Python if needed)
 cp config.example.yaml config.yaml   # then edit it
-.venv/bin/meshcore-ha-sensor --config config.yaml
+uv run meshcore-ha-sensor --config config.yaml
 ```
 
 `--config` defaults to `config.yaml` in the current directory. A missing or
@@ -259,12 +259,17 @@ Without compose: `docker build -t meshcore-ha-sensor .` then
 
 ## Develop & test
 
+The project is managed with [uv](https://docs.astral.sh/uv/): `pyproject.toml`
+declares the dependencies, `uv.lock` pins them, `.python-version` pins Python.
+
 ```bash
-make venv        # .venv + editable install with dev deps
-make test        # unit tests
-make lint        # ruff
-make smoke       # print the telemetry config.example.yaml would serve (no radio)
-make run         # run with ./config.yaml (CONFIG=path to override)
+uv sync                                # .venv with the app, its deps and the dev tools
+uv run pytest                          # unit tests
+uv run ruff check .                    # lint
+uv run scripts/smoke.py [config.yaml]  # print the telemetry a config would serve (no radio)
+uv run meshcore-ha-sensor              # run with ./config.yaml (--config PATH to override)
+uv lock --upgrade                      # refresh the pinned dependency versions
+bash scripts/fetch-research.sh         # (re)fetch protocol ground truth into .research/
 ```
 
 ## License

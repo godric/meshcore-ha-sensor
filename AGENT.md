@@ -243,6 +243,7 @@ config.example.yaml      # commented example config (drift-checked against DEFAU
 Dockerfile               # python:3.14-slim, venv copied from a build stage, uid 1000, /config volume
 compose.yaml             # ./config -> /config, HOME_ASSISTANT_TOKEN passthrough
 pyproject.toml           # private app (Do Not Upload); console script `meshcore-ha-sensor`
+uv.lock, .python-version # uv: pinned dependency versions, Python 3.14
 meshcore_ha_sensor/
   config.py              # Settings: YAML file (+ env overrides), data_dir resolution
   cayenne_lpp.py         # dependency-free CayenneLPP encoder + type table
@@ -268,8 +269,8 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
   There is no demo/offline mode (removed 2026-09-29 by the user, with the
   `LoopbackTransport`, the plaintext request path and `poll_interval_seconds`):
   REQ parsing is `openhop_core`'s, the node only builds the LPP body.
-- `make smoke` (`scripts/smoke.py [config]`) prints the telemetry a config would
-  serve without a radio; `make run` runs `./config.yaml`.
+- `uv run scripts/smoke.py [config]` prints the telemetry a config would serve
+  without a radio; `uv run meshcore-ha-sensor` runs `./config.yaml`.
 
 ## 7. On-air procedure with a stock companion
 1. Flash a MeshCore `*_companion_radio_wifi` build (current release: needs CMD 65)
@@ -290,6 +291,10 @@ scripts/                 # fetch-research.sh, smoke.py, check_lpp_parity.py
    must NOT produce a second response.
 
 ## 8. Conventions
+- Tooling is uv only (no Makefile): `uv sync` (app + `dev` dependency group),
+  `uv run pytest`, `uv run ruff check .`; `uv.lock` pins every dependency and the
+  Docker build installs from it with `uv sync --locked --no-dev`. `.python-version`
+  pins 3.14.
 - Python ≥ 3.14, `ruff` (line-length 100, target py314), `pytest` (+ `pytest-asyncio`).
 - Runtime deps: `openhop-core==1.1.3` (MeshCore codec: packets/crypto/identity/LPP),
   pinned so wire formats stay what was verified on-air; `PyYAML` for config;

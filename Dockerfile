@@ -9,12 +9,17 @@
 # the container user (uid/gid 1000 unless you run with --user).
 
 FROM python:3.14-slim AS build
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
-RUN python -m venv /opt/venv
+COPY --from=ghcr.io/astral-sh/uv:0.12.19 /uv /bin/uv
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 WORKDIR /src
-COPY pyproject.toml ./
+# Dependencies first (cached until uv.lock changes), then the app itself.
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv sync --locked --no-dev --no-install-project
 COPY meshcore_ha_sensor ./meshcore_ha_sensor
-RUN /opt/venv/bin/pip install .
+RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.14-slim
 ENV PATH=/opt/venv/bin:$PATH \

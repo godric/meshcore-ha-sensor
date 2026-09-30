@@ -1,5 +1,5 @@
-# A standalone app, not a library: installed only to get its dependencies and the
-# `meshcore-ha-sensor` command (locally with `make venv`, or in the Docker image).
+# A standalone app, not a library, managed with uv: `uv sync` installs the pinned
+# dependencies (uv.lock) plus the `meshcore-ha-sensor` command into .venv.
 # "Private :: Do Not Upload" makes PyPI reject any accidental upload.
 
 [build-system]
@@ -17,7 +17,8 @@ classifiers = ["Private :: Do Not Upload"]
 # hass-client for Home Assistant; aiohttp is imported directly too (its session).
 dependencies = ["openhop-core==1.1.3", "PyYAML>=6.0", "hass-client>=1.3.1", "aiohttp>=3.9"]
 
-[project.optional-dependencies]
+# Installed by `uv sync` by default (uv's "dev" group); the Docker image skips it.
+[dependency-groups]
 dev = [
   "pytest>=8.2.0",
   "pytest-asyncio>=0.23.0",
