@@ -25,9 +25,12 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-# Max CayenneLPP bytes in a telemetry RESPONSE (self GPS entry + items), leaving
-# headroom under MeshCore's per-packet payload budget (AGENT.md §3.3).
-MAX_TELEMETRY_LPP_BYTES = 128
+# Max CayenneLPP bytes in a telemetry RESPONSE (self GPS entry + items). A flood
+# REQ is answered with a path-return carrying the REQ's path (up to 64 bytes),
+# and CMD_SEND_RAW_PACKET adds 2 bytes against the companion's 176-byte frame.
+# Measured with openhop_core: 88 LPP bytes is the most that still yields a
+# sendable reply (168-byte frame) for every path length; 92+ does not.
+MAX_TELEMETRY_LPP_BYTES = 88
 
 # LPP_GPS (LPPDataHelpers.h:29,56-57): lat/lon/alt as signed 24-bit big-endian.
 LPP_GPS_TYPE_ID = 0x88

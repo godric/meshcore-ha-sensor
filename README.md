@@ -201,8 +201,8 @@ app shows both depends on the app; if it merges them, give one another `channel`
 
 The response lists readings grouped by channel, in config order within a
 channel. Bundling saves no bytes: every reading carries its own 2-byte header.
-The whole response must fit 128 LPP bytes; a config that could exceed it is
-rejected at startup.
+The whole response must fit 88 LPP bytes, so a reply fits one packet even for
+a requester many hops away; a config that could exceed it is rejected at startup.
 
 ### Home Assistant items
 

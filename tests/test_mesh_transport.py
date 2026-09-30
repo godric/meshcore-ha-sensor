@@ -156,6 +156,40 @@ async def test_raw_advert_alone_does_not_make_sender_known(tmp_path):
     assert await transport._handle_raw(_telemetry_req(sender, sensor_pub, int(time.time()))) is None
 
 
+@pytest.mark.parametrize(
+    ("path_len_byte", "path_bytes"),
+    [
+        (63, 63),  # 63 hops of 1-byte hashes
+        ((1 << 6) | 32, 64),  # 32 hops of 2-byte hashes: MAX_PATH_SIZE
+    ],
+)
+async def test_reply_to_the_longest_path_fits_one_command_frame(
+    tmp_path, path_len_byte, path_bytes
+):
+    # A flood REQ is answered with a path-return that carries the REQ's path back.
+    # At the full LPP budget it must still be built and fit CMD_SEND_RAW_PACKET.
+    transport = _make(tmp_path)
+
+    class FullBudgetNode:
+        def telemetry_lpp(self, perm_mask: int) -> bytes:
+            return bytes(cayenne_lpp.MAX_TELEMETRY_LPP_BYTES)
+
+    transport._setup(FullBudgetNode())
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()
+    _heard(transport, sender)
+    shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
+    plaintext = struct.pack("<I", int(time.time())) + bytes([0x03, 0xF8, 0, 0, 0])
+    req = PacketBuilder.create_datagram(
+        PAYLOAD_TYPE_REQ, Identity(sensor_pub), sender, shared, plaintext, route_type="flood"
+    )
+    req.path = bytearray(range(1, path_bytes + 1))
+    req.path_len = path_len_byte
+    reply = await transport._handle_raw(bytes(req.write_to()))
+    assert reply is not None
+    assert 2 + len(reply) <= MAX_PAYLOAD_SIZE  # CMD65 header + packet
+
+
 def test_peer_table_forgets_least_recently_heard(tmp_path, monkeypatch):
     monkeypatch.setattr(mesh_transport, "MAX_KNOWN_SENDERS", 2)
     transport = _make(tmp_path)

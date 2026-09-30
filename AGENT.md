@@ -89,11 +89,16 @@ Re-clone: see `scripts/fetch-research.sh`.
   reproduces it byte-for-byte for the six supported types — proven across a
   value sweep by `scripts/check_lpp_parity.py`. `current` is **signed**; we
   **reject** out-of-range values instead of the firmware's silent low-byte wrap.
-- Payload budget: a telemetry RESPONSE (4-byte tag + LPP) must fit one MeshCore
-  packet (`MAX_PACKET_PAYLOAD` minus header/MAC/padding, order of ~150–170 B).
-  `build_items` rejects a configured set whose self GPS entry (11 B, when a
-  location is set) + item entries exceed `MAX_TELEMETRY_LPP_BYTES` (128,
-  deliberate headroom).
+- Payload budget: `build_items` rejects a configured set whose self GPS entry
+  (11 B, when a location is set) + item entries exceed `MAX_TELEMETRY_LPP_BYTES`
+  (**88**). Why 88: a flood REQ is answered with a PATH-return that embeds the
+  REQ's path (up to `MAX_PATH_SIZE` 64 B), AES-padded to 16 B blocks, and
+  `CMD_SEND_RAW_PACKET` adds 2 B against the companion's `MAX_FRAME_SIZE` 176.
+  Measured through `openhop_core` (test
+  `test_reply_to_the_longest_path_fits_one_command_frame`): at ≤ 88 LPP bytes
+  every path length (63 × 1-byte, 32 × 2-byte hashes) yields a 168 B frame; at
+  92+ long paths give a 184 B frame (dropped) or no reply at all (128 B, the old
+  budget, failed from a 30-byte path).
 
 ### 3.4 Companion frame protocol (our transport)
 - Frame: `prefix(1) | len(u16 LE) | payload`. `'<' 0x3C` = app→node,

@@ -57,7 +57,7 @@ def test_out_of_range_endpoint_rejected_at_startup():
 
 
 def test_payload_budget_enforced():
-    # Each temperature entry is 4 bytes; enough of them exceed the 128-byte budget.
+    # Each temperature entry is 4 bytes; enough of them exceed the LPP budget.
     too_many = [
         {"name": f"t{i}", "lpp_type": "temperature", "channel": 2 + i, "min": 0, "max": 1}
         for i in range((MAX_TELEMETRY_LPP_BYTES // 4) + 2)
