@@ -10,7 +10,7 @@ services:
     # The container runs as uid/gid 1000; match the owner of ./config if yours differs.
     # user: "1000:1000"
     volumes:
-      - ./config:/config
+      - ./mount/config:/config
     environment:
       # Optional: keep the Home Assistant token out of config.yaml by setting it
       # in the shell or in a .env file next to this compose.yaml.
