@@ -16,6 +16,7 @@ import logging
 import os
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 from openhop_core.companion.constants import (
@@ -41,6 +42,7 @@ from openhop_core.protocol.constants import (
     ADVERT_FLAG_IS_CHAT_NODE,
     ADVERT_FLAG_IS_SENSOR,
     PAYLOAD_TYPE_ADVERT,
+    PAYLOAD_TYPE_PATH,
     PAYLOAD_TYPE_REQ,
     PAYLOAD_TYPE_RESPONSE,
 )
@@ -84,12 +86,12 @@ def _telemetry_req(sender: LocalIdentity, sensor_pub: bytes, ts: int, perm: int 
     return bytes(req.write_to())
 
 
-def _contact_frame(code: int, pubkey: bytes, name: str = "s") -> bytes:
+def _contact_frame(code: int, pubkey: bytes, name: str = "s", node_type: int = 1) -> bytes:
     """A firmware contact frame (``MyMesh::writeContactRespFrame`` layout)."""
     return (
         bytes([code])
         + pubkey
-        + bytes([1, 0, 0xFF])  # type chat, flags, out_path_len
+        + bytes([node_type, 0, 0xFF])  # type (1 chat, 2 repeater), flags, out_path_len
         + bytes(64)  # out_path
         + name.encode().ljust(32, b"\0")
         + struct.pack("<IiiI", 0, 0, 0, 0)  # last_advert, lat, lon, lastmod
@@ -308,6 +310,7 @@ class _FakeBridge:
         self._writer = None
         self.port = 0
         self.connections = 0
+        self.setups = 0  # connections that loaded the contacts (client setup done)
         self.eofs = 0  # connections the client closed
 
     async def start(self) -> None:
@@ -341,6 +344,7 @@ class _FakeBridge:
             for pubkey in self.contacts:
                 await self._reply(writer, _contact_frame(RESP_CODE_CONTACT, pubkey))
             await self._reply(writer, bytes([RESP_CODE_END_OF_CONTACTS]) + struct.pack("<I", 0))
+            self.setups += 1
         elif code == CMD_SEND_RAW_PACKET:
             self.injected.append(bytes(payload[2:]))
             reply = bytes([RESP_CODE_OK]) if self.ok else bytes([RESP_CODE_ERR, 3])
@@ -513,7 +517,7 @@ async def test_reconnect_delay_resets_after_a_working_connection(tmp_path):
     )
     try:
         for expected in (1, 2, 3):
-            assert await _until(lambda n=expected: len(bridge.injected) >= n)  # up + advert
+            assert await _until(lambda n=expected: bridge.setups >= n)  # connected + set up
             bridge.drop()
     finally:
         await transport.stop()
@@ -586,3 +590,165 @@ def test_invalid_configured_identity_key_raises(tmp_path):
         CompanionRawTransport(
             host="x", port=0, data_dir=str(tmp_path), identity_key="not-hex", node_name="s"
         )
+
+
+def _login_req(sender: LocalIdentity, sensor_pub: bytes, password: str = "") -> bytes:
+    """A MeshCore app login (ANON_REQ), as sent before requesting telemetry."""
+    contact = SimpleNamespace(public_key=sensor_pub.hex(), type=4, out_path_len=-1)
+    return bytes(PacketBuilder.create_login_packet(contact, sender, password).write_to())
+
+
+async def test_guest_login_is_accepted_and_teaches_the_sender(tmp_path):
+    transport = _make(tmp_path)
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()  # never heard by the companion
+
+    reply = await transport._handle_raw(_login_req(sender, sensor_pub))
+    assert reply is not None
+    rp = Packet()
+    rp.read_from(reply)
+    assert rp.get_payload_type() == PAYLOAD_TYPE_PATH  # flood login -> path return
+    # The login carried the full pubkey, so the follow-up telemetry REQ resolves.
+    assert await transport._handle_raw(_telemetry_req(sender, sensor_pub, int(time.time()) + 1))
+
+
+async def test_login_for_another_node_is_ignored(tmp_path):
+    transport = _make(tmp_path)
+    other = LocalIdentity()
+    assert await transport._handle_raw(_login_req(LocalIdentity(), other.get_public_key())) is None
+
+
+async def test_allowlist_refuses_a_strangers_login(tmp_path):
+    friend, stranger = LocalIdentity(), LocalIdentity()
+    transport = _make_allowlisted(tmp_path, [friend])
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    assert await transport._handle_raw(_login_req(stranger, sensor_pub)) is None
+    assert await transport._handle_raw(_login_req(friend, sensor_pub)) is not None
+
+
+async def test_reply_summary_names_the_requester_and_both_routes(tmp_path):
+    transport = _make(tmp_path)
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()
+    pubkey = sender.get_public_key()
+    transport._on_push(PUSH_CODE_NEW_ADVERT, _contact_frame(PUSH_CODE_NEW_ADVERT, pubkey, "Phone"))
+
+    login = Packet()
+    login.read_from(_login_req(sender, sensor_pub))
+    login.set_path(bytes([0x27, 0x93]))  # relayed by two repeaters
+    _raw, summary = await transport._handle_rx(bytes(login.write_to()))
+    me = sensor_pub[:1].hex().upper()
+    caller = pubkey[:1].hex().upper()
+    assert summary.startswith(f"login from 'Phone' key={pubkey.hex()} (")
+    assert f"  in:  flood, 2 hops, 1-byte hashes: {caller} -> 27 -> 93 -> {me}\n" in summary
+    assert f"\n    {caller}  Phone\n    27\n    93\n    {me}  sens (this sensor)\n" in summary
+    assert "  out: flood (relayed by every repeater; no fixed route), as a PATH return" in summary
+
+    _raw, summary = await transport._handle_rx(_telemetry_req(sender, sensor_pub, int(time.time())))
+    assert summary.startswith(f"telemetry REQ from 'Phone' key={pubkey.hex()}")
+    assert "  in:  direct (the route is consumed on the way" in summary
+
+
+async def test_reconnect_does_not_advertise_again(tmp_path):
+    bridge = _FakeBridge()
+    await bridge.start()
+    transport = CompanionRawTransport(
+        host="127.0.0.1", port=bridge.port, data_dir=str(tmp_path), node_name="s",
+        advert_interval_seconds=3600.0, response_delay_seconds=0.0, reconnect_delays=(0.01,),
+    )
+    await transport.start(
+        SensorNode(Settings.load({"companion": {"host": "127.0.0.1"}, "items": ITEMS}))
+    )
+    try:
+        assert await _until(lambda: len(bridge.injected) == 1)  # startup advert
+        bridge.drop()
+        assert await _until(lambda: bridge.setups == 2)
+        await asyncio.sleep(0.1)
+        assert len(bridge.injected) == 1  # the advert schedule survived the reconnect
+    finally:
+        await transport.stop()
+        await bridge.close()
+
+
+async def test_late_inject_reply_is_skipped_without_reconnecting(tmp_path):
+    transport = _make(tmp_path)
+    closed = []
+    transport._writer = SimpleNamespace(close=lambda: closed.append(True))
+    transport._resp_queue = asyncio.Queue()
+    ok = {RESP_CODE_OK, RESP_CODE_ERR}
+
+    with pytest.raises(TimeoutError):
+        await transport._await_response("send_raw_packet", ok, 0.01, tolerate_late=True)
+    assert not closed and transport._late_acks == 1
+
+    # The overdue OK arrives first (the companion answers in order), then ours.
+    transport._resp_queue.put_nowait(bytes([RESP_CODE_ERR, 3]))
+    transport._resp_queue.put_nowait(bytes([RESP_CODE_OK]))
+    frame = await transport._await_response("send_raw_packet", ok, 0.01, tolerate_late=True)
+    assert frame == bytes([RESP_CODE_OK]) and transport._late_acks == 0
+
+
+async def test_too_many_unconfirmed_injects_drop_the_connection(tmp_path):
+    transport = _make(tmp_path)
+    closed = []
+    transport._writer = SimpleNamespace(close=lambda: closed.append(True))
+    transport._resp_queue = asyncio.Queue()
+    for _ in range(mesh_transport.MAX_LATE_ACKS + 1):
+        with pytest.raises(TimeoutError):
+            await transport._await_response(
+                "send_raw_packet", {RESP_CODE_OK}, 0.01, tolerate_late=True
+            )
+    assert closed == [True]
+
+
+async def test_path_from_requester_makes_replies_direct(tmp_path):
+    transport = _make(tmp_path)
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()
+    _heard(transport, sender)
+    shared = Identity(sensor_pub).calc_shared_secret(sender.get_private_key())
+    path_pkt = PacketBuilder.create_path_return(
+        dest_hash=sensor_pub[0], src_hash=sender.get_public_key()[0], secret=shared,
+        path=[0x27, 0x93], extra_type=0x03, extra=bytes(4), path_len_encoded=2,
+    )
+    assert await transport._handle_raw(bytes(path_pkt.write_to())) is None
+    client = transport._clients[sender.get_public_key()]
+    assert (client.out_path, client.out_path_len) == (bytes([0x27, 0x93]), 2)
+
+    raw, summary = await transport._handle_rx(_telemetry_req(sender, sensor_pub, int(time.time())))
+    reply = Packet()
+    reply.read_from(raw)
+    assert reply.is_route_direct() and bytes(reply.path) == bytes([0x27, 0x93])
+    me = sensor_pub[:1].hex().upper()
+    caller = sender.get_public_key()[:1].hex().upper()
+    assert f"  out: direct, 2 hops, 1-byte hashes: {me} -> 27 -> 93 -> {caller}" in summary
+    assert _decrypt_response(raw, sensor_pub, sender)  # still readable by the requester
+
+
+async def test_route_hops_name_the_repeaters_at_the_packets_hash_width(tmp_path):
+    transport = _make(tmp_path)
+    sensor_pub = bytes.fromhex(transport.public_key_hex)
+    sender = LocalIdentity()
+    _heard(transport, sender)
+
+    def repeater(prefix: bytes, name: str) -> None:
+        pubkey = prefix + bytes(32 - len(prefix))
+        frame = _contact_frame(RESP_CODE_CONTACT, pubkey, name, node_type=2)
+        transport._note_name(frame)
+
+    repeater(bytes([0x27, 0xA1]), "Balcony")
+    repeater(bytes([0x93, 0xB2]), "Tower")
+    repeater(bytes([0x93, 0xB3]), "Tower-2")  # same first byte, other 2-byte hash
+    transport._note_name(_contact_frame(RESP_CODE_CONTACT, bytes([0x27, 0xA1]) + bytes(30), "Bob"))
+
+    login = Packet()
+    login.read_from(_login_req(sender, sensor_pub))
+    login.set_path(bytes([0x27, 0xA1, 0x93, 0xB2]), (1 << 6) | 2)  # 2 hops, 2-byte hashes
+    _raw, summary = await transport._handle_rx(bytes(login.write_to()))
+    assert "-> 27A1 -> 93B2 ->" in summary  # 2-byte hashes, as the packet carries them
+    assert "\n    27A1  Balcony\n    93B2  Tower\n" in summary
+
+    login.set_path(bytes([0x93]), 1)  # 1-byte hash: both Tower repeaters match
+    _raw, summary = await transport._handle_rx(bytes(login.write_to()))
+    assert "1 hop, 1-byte hashes" in summary
+    assert "\n    93\n" in summary  # collision: no name rather than a guess

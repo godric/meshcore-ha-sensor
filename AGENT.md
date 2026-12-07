@@ -182,6 +182,37 @@ Re-clone: see `scripts/fetch-research.sh`.
   ACL, `SensorMesh.cpp:483-534`); ACL entries come from admin-password login or
   CLI. We have no login/roles: a listed key gets telemetry up to
   `telemetry_permissions`; no per-key permission masks.
+- **Guest login (`ANON_REQ`)** (2026-12-07): the MeshCore app logs in to a sensor
+  before asking for telemetry; unanswered, it retries and never sends the REQ.
+  `openhop_core`'s `LoginServerHandler` answers it (flood → PATH return, like
+  `SensorMesh::onAnonDataRecv`). Granted under the access policy above (public:
+  anyone; whitelist: listed keys), password ignored (no admin role), role
+  GUEST. The login carries the full pubkey, so the sender is remembered and its
+  follow-up REQ resolves without an advert.
+- **Slow inject acks** (2026-12-07): an openHop bridge acks CMD 65 only once the
+  packet went out on air, behind the repeater's traffic and duty-cycle budget
+  (`packet_router.inject_packet`, serialized): seen 1.5 s to > 30 s. After
+  `INJECT_TIMEOUT` (30 s) we stop waiting but keep the connection; the companion
+  answers in order, so the overdue OK/ERR is skipped (`_late_acks`). After
+  `MAX_LATE_ACKS` + 1 unconfirmed injects the link is dropped and re-established.
+- **Advert schedule survives reconnects** (`_next_advert_at`): a flapping link no
+  longer re-advertises on every connect; a failed advert retries after 5 min.
+- **Reply routes** (2026-12-07, firmware `onPeerPathRecv`): a PATH packet from a
+  known requester (sent after our PATH-return) is decrypted and its path stored
+  as the client's `out_path`, so `openhop_core` answers its next direct REQ
+  (and direct logins) directly instead of flooding. A flood login clears it.
+  Memory only, like the replay watermarks.
+- **Reply log (INFO)**: every reply logs what it answers, the requester's name
+  (from the companion's contacts / NEW_ADVERT pushes) and full key, the inbound
+  route (flood/direct + hop hashes) and the reply route; learned routes too.
+  Hops are split at the width in the packet's own `path_len` bits 6-7 (chosen by
+  its originator: a request carries the requester's width, a reply mirrors it;
+  our `path_hash_mode` only sets our adverts' width). Each route is logged as a
+  header with the whole chain (`2004 -> 27A1 -> 93B2 -> 64F6`, requester and
+  this sensor at the ends), then one node per line with the repeater whose key
+  starts with the hash (companion contacts of type repeater), left blank when
+  several match. A flood reply has no fixed route; a direct request's route is
+  consumed on the way, so neither shows hops.
 - **Replay watermarks are memory-only**, matching firmware: `ClientACL::save`
   persists pubkey/permissions/sync_since/path/secret but not `last_timestamp`
   (`src/helpers/ClientACL.cpp:66-72`). A replayed REQ can be answered once after

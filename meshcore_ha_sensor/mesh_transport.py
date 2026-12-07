@@ -4,7 +4,8 @@ The app holds its OWN sensor keypair and uses a MeshCore companion's TCP frame
 interface (stock ``companion_radio`` WiFi firmware) purely as a radio:
 - inbound OTA arrives as ``PUSH_CODE_LOG_RX_DATA`` (0x88) frames — we answer
   ``GET_TELEMETRY_DATA`` REQs addressed to our hash from senders the companion
-  knows (see below); other packets, raw adverts included, are ignored;
+  knows (see below), and guest logins (``ANON_REQ``) from allowed requesters;
+  other packets, raw adverts included, are ignored;
 - outbound packets (our SENSOR self-adverts and telemetry RESPONSEs) are injected
   verbatim via ``CMD_SEND_RAW_PACKET`` (65), which needs a recent firmware.
 
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from openhop_core.companion.constants import (
+    ADV_TYPE_REPEATER,
     CMD_APP_START,
     CMD_GET_CONTACTS,
     CMD_SEND_RAW_PACKET,
@@ -52,16 +54,22 @@ from openhop_core.companion.constants import (
     RESP_CODE_OK,
     RESP_CODE_SELF_INFO,
 )
+from openhop_core.node.handlers.login_server import LoginServerHandler
 from openhop_core.node.handlers.protocol_request import (
     REQ_TYPE_GET_TELEMETRY_DATA,
     ProtocolRequestHandler,
 )
+from openhop_core.protocol import PathUtils
 from openhop_core.protocol.constants import (
     ADVERT_FLAG_HAS_LOCATION,
     ADVERT_FLAG_HAS_NAME,
     ADVERT_FLAG_IS_SENSOR,
+    PAYLOAD_TYPE_ANON_REQ,
+    PAYLOAD_TYPE_PATH,
     PAYLOAD_TYPE_REQ,
+    PERM_ACL_GUEST,
 )
+from openhop_core.protocol.crypto import CryptoUtils
 from openhop_core.protocol.identity import Identity, LocalIdentity
 from openhop_core.protocol.packet import Packet
 from openhop_core.protocol.packet_builder import PacketBuilder
@@ -81,6 +89,32 @@ MAX_KNOWN_SENDERS = 1024
 # over once a connection worked (handshake + contacts loaded).
 RECONNECT_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 RX_QUEUE_MAX = 256  # bounded inbound OTA backlog
+# An openHop bridge acknowledges CMD_SEND_RAW_PACKET only once the packet went
+# out on air, behind the repeater's own traffic and duty-cycle budget (observed
+# 1.5 s to > 30 s). Past INJECT_TIMEOUT we stop waiting but keep the connection:
+# the companion answers commands in order, so the late OK/ERR is recognised and
+# skipped. Only after MAX_LATE_ACKS unanswered injects is the link declared stuck.
+INJECT_TIMEOUT = 30.0
+MAX_LATE_ACKS = 3
+# A failed advert is retried after this long instead of the full advert interval.
+ADVERT_RETRY_SECONDS = 300.0
+
+
+# Contact frame layout (firmware writeContactRespFrame, also PUSH_CODE_NEW_ADVERT):
+# [code][pubkey 32][type][flags][out_path_len][out_path 64][name 32]...
+_CONTACT_NAME = slice(1 + PUB_KEY_SIZE + 3 + 64, 1 + PUB_KEY_SIZE + 3 + 64 + 32)
+
+
+def _indent(lines: list[str]) -> str:
+    return "\n".join(f"  {line}" for line in lines)
+
+
+def _path_hops(path: bytes, path_len: int) -> list[bytes]:
+    """Per-hop hashes of an encoded ``path_len`` + path bytes (1-3 bytes each,
+    per path_len bits 6-7: the width the packet's originator chose)."""
+    size = PathUtils.get_path_hash_size(path_len)
+    count = PathUtils.get_path_hash_count(path_len)
+    return [bytes(path[i * size : (i + 1) * size]) for i in range(count)]
 
 
 class MeshProtocolError(RuntimeError):
@@ -98,8 +132,8 @@ class SensorClient:
     def __init__(self, pubkey: bytes) -> None:
         self.id = Identity(pubkey)
         self.public_key = pubkey
-        self.out_path = b""
-        self.out_path_len = -1
+        self.out_path = b""  # route to the requester, learned from its PATH packets
+        self.out_path_len = -1  # -1: unknown -> replies flood
         self.last_timestamp = 0  # replay watermark (handler updates it)
 
 
@@ -134,6 +168,10 @@ class CompanionRawTransport:
         self._priority = priority
         self._reconnect_delays = reconnect_delays
         self._established = False  # the current connection finished its setup
+        self._late_acks = 0  # injects whose OK/ERR is still to come (this connection)
+        # Monotonic time of the next advert; kept across reconnects so a flapping
+        # link does not re-advertise (and spend airtime) on every connect.
+        self._next_advert_at = 0.0
 
         self._local = self._load_or_create_identity()
         self.our_hash = self._local.get_public_key()[0]
@@ -151,6 +189,10 @@ class CompanionRawTransport:
 
         self._node: SensorNode | None = None
         self._handler: ProtocolRequestHandler | None = None
+        self._login: LoginServerHandler | None = None
+        self._names: dict[bytes, str] = {}  # display names from the companion (log only)
+        self._repeaters: dict[bytes, str] = {}  # repeater key -> name, to label route hops
+        self._peer: bytes | None = None  # requester of the packet being handled
         self._writer: asyncio.StreamWriter | None = None
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -285,6 +327,67 @@ class CompanionRawTransport:
         self._clients[pubkey] = client
         return is_new
 
+    def _note_name(self, frame: bytes) -> None:
+        """Keep the display name from a companion contact frame (for the log)."""
+        if len(frame) < _CONTACT_NAME.stop:
+            return
+        pubkey = bytes(frame[1 : 1 + PUB_KEY_SIZE])
+        name = bytes(frame[_CONTACT_NAME]).split(b"\0", 1)[0].decode("utf-8", "replace")
+        if not name:
+            return
+        self._names.pop(pubkey, None)
+        if len(self._names) >= MAX_KNOWN_SENDERS:
+            del self._names[next(iter(self._names))]
+        self._names[pubkey] = name
+        if frame[1 + PUB_KEY_SIZE] == ADV_TYPE_REPEATER:  # hops are repeaters
+            self._repeaters.pop(pubkey, None)
+            if len(self._repeaters) >= MAX_KNOWN_SENDERS:
+                del self._repeaters[next(iter(self._repeaters))]
+            self._repeaters[pubkey] = name
+
+    def _hop_name(self, hop: bytes) -> str:
+        """Name of the repeater whose key starts with ``hop`` (same width), or ""
+        when none is known or several match (a short hash collides)."""
+        names = [n for pk, n in self._repeaters.items() if pk.startswith(hop)]
+        return names[0] if len(names) == 1 else ""
+
+    def _path_lines(
+        self, kind: str, hops: list[bytes], size: int, first: bytes, last: bytes
+    ) -> list[str]:
+        """A route as indented lines, one node per line: ``first``, each hop
+        (with its repeater name when unambiguous), then ``last``."""
+        n = len(hops)
+        chain = " -> ".join(h[:size].hex().upper() for h in (first, *hops, last))
+        lines = [f"{kind}, {n} hop{'' if n == 1 else 's'}, {size}-byte hashes: {chain}"]
+        width = 2 * size
+        lines.append(f"  {first[:size].hex().upper():<{width}}  {self._node_label(first)}")
+        for hop in hops:
+            lines.append(f"  {hop.hex().upper():<{width}}  {self._hop_name(hop)}".rstrip())
+        lines.append(f"  {last[:size].hex().upper():<{width}}  {self._node_label(last)}")
+        return lines
+
+    def _node_label(self, pubkey: bytes) -> str:
+        if pubkey == self._local.get_public_key():
+            return f"{self._node_name} (this sensor)"
+        return self._names.get(pubkey, "(requester)")
+
+    def _route_lines(self, pkt: Packet, peer: bytes, inbound: bool) -> list[str]:
+        """Route a packet takes between ``peer`` and us, one node per line."""
+        me = bytes(self._local.get_public_key())
+        hops = _path_hops(bytes(pkt.path or b""), pkt.path_len)
+        size = pkt.get_path_hash_size()
+        if pkt.is_route_flood():
+            if inbound:  # a flood collects the hops it went through, in order
+                return self._path_lines("flood", hops, size, peer, me)
+            return ["flood (relayed by every repeater; no fixed route)"]
+        if inbound:  # a direct packet consumes its route on the way
+            return ["direct (the route is consumed on the way, not visible here)"]
+        return self._path_lines("direct", hops, size, me, peer)
+
+    def _peer_label(self, pubkey: bytes) -> str:
+        name = self._names.get(pubkey)
+        return f"{name!r} key={pubkey.hex()}" if name else f"(unnamed) key={pubkey.hex()}"
+
     def _forget(self, pubkey: bytes) -> None:
         del self._clients[pubkey]
         bucket = self._by_hash[pubkey[0]]
@@ -298,6 +401,8 @@ class CompanionRawTransport:
             # Both start with the advertiser's pubkey; the firmware has verified
             # the advert's signature before pushing either.
             pubkey = bytes(payload[1 : 1 + PUB_KEY_SIZE])
+            if code == PUSH_CODE_NEW_ADVERT:
+                self._note_name(payload)
             if self._remember(pubkey):
                 logger.info("learned sender 0x%02X (%s…)", pubkey[0], pubkey.hex()[:12])
         elif code == PUSH_CODE_CONTACTS_FULL and not self._contacts_full_reported:
@@ -332,6 +437,75 @@ class CompanionRawTransport:
             request_handlers={REQ_TYPE_GET_TELEMETRY_DATA: self._on_get_telemetry},
             log_fn=logger.debug,
         )
+        self._login = LoginServerHandler(
+            local_identity=self._local,
+            log_fn=logger.debug,
+            authenticate_callback=self._authenticate_login,
+            get_out_path=self._login_out_path,
+            clear_out_path=self._clear_out_path,
+        )
+
+    def _login_out_path(self, ident: Identity) -> tuple[bytes, int] | None:
+        client = self._clients.get(bytes(ident.get_public_key()))
+        if client is None or client.out_path_len < 0:
+            return None
+        return client.out_path, client.out_path_len
+
+    def _clear_out_path(self, ident: Identity) -> None:
+        # Firmware handleLoginReq: a flood login means the route must be rediscovered.
+        client = self._clients.get(bytes(ident.get_public_key()))
+        if client is not None:
+            client.out_path, client.out_path_len = b"", -1
+
+    def _learn_path(self, pkt: Packet) -> None:
+        """Store the route a requester sent us in a PATH packet (firmware
+        ``onPeerPathRecv``): later replies to it go direct instead of flooding."""
+        payload = bytes(pkt.payload)
+        if len(payload) < 4:
+            return
+        for client in self._get_clients(payload[1]):
+            secret = client.id.calc_shared_secret(self._local.get_private_key())
+            try:
+                data = CryptoUtils.mac_then_decrypt(secret[:16], secret, payload[2:])
+            except Exception:  # noqa: BLE001, S112 - wrong candidate (hash collision)
+                continue
+            if not data or not PathUtils.is_valid_path_len(data[0]):
+                return
+            path_len = data[0]
+            path = bytes(data[1 : 1 + PathUtils.get_path_byte_len(path_len)])
+            client.out_path, client.out_path_len = path, path_len
+            peer = bytes(client.public_key)
+            lines = self._path_lines(
+                "direct", _path_hops(path, path_len), PathUtils.get_path_hash_size(path_len),
+                bytes(self._local.get_public_key()), peer,
+            )
+            logger.info(
+                "learned route to %s:\n%s", self._peer_label(peer), _indent(lines)
+            )
+            return
+
+    def _authenticate_login(
+        self, client: Identity, _secret: bytes, _password: str, _timestamp: int
+    ) -> tuple[bool, int]:
+        """Grant a guest login to any requester the access policy allows.
+
+        The MeshCore app logs in to a sensor (``ANON_REQ``) before asking for
+        telemetry. There is no admin role here, so the password is ignored: public
+        mode accepts everyone, an ``allowed_requesters`` list only its keys. The
+        login carries the full pubkey, so the follow-up REQ (1-byte sender hash)
+        resolves even if the companion never stored this peer.
+        """
+        pubkey = bytes(client.get_public_key())
+        if self._allowlist:
+            ok = pubkey in self._allowlist
+        else:
+            self._remember(pubkey)
+            ok = pubkey in self._clients
+        if ok:
+            self._peer = pubkey
+        else:
+            logger.info("refused login from %s", self._peer_label(pubkey))
+        return ok, PERM_ACL_GUEST
 
     async def stop(self) -> None:
         self._stop.set()
@@ -349,6 +523,7 @@ class CompanionRawTransport:
     def _on_get_telemetry(self, client: SensorClient, timestamp: int, req_data: bytes) -> bytes:
         # req_data[0] is the firmware inverse permission mask.
         perm_mask = (~req_data[0]) & 0xFF if req_data else 0x00
+        self._peer = bytes(client.public_key)
         assert self._node is not None
         return self._node.telemetry_lpp(perm_mask)
 
@@ -356,22 +531,69 @@ class CompanionRawTransport:
         """Process one raw OTA packet; return raw RESPONSE bytes to inject, or None.
 
         Testable core: no I/O. Answers telemetry REQs addressed to our hash from
-        senders the companion knows.
+        senders the companion knows, and guest logins.
         """
+        handled = await self._handle_rx(raw)
+        return handled[0] if handled else None
+
+    async def _handle_rx(self, raw: bytes) -> tuple[bytes, str] | None:
+        """Like :meth:`_handle_raw`, plus a log summary of the reply: what it
+        answers, the requester (name, key) and the route both ways."""
+        self._peer = None
         pkt = Packet()
         try:
             if not pkt.read_from(raw):
                 return None
         except Exception:  # noqa: BLE001 - untrusted RF bytes; never crash the reader
+            logger.debug("rx %d bytes: unparseable", len(raw))
             return None
-        if pkt.get_payload_type() != PAYLOAD_TYPE_REQ:
+        if logger.isEnabledFor(logging.DEBUG):
+            dest = f"0x{pkt.payload[0]:02X}" if pkt.payload else "-"
+            logger.debug(
+                "rx type=0x%02X dest=%s %d bytes%s",
+                pkt.get_payload_type(),
+                dest,
+                len(raw),
+                " (ours)" if pkt.payload and pkt.payload[0] == self.our_hash else "",
+            )
+        ptype = pkt.get_payload_type()
+        if ptype not in (PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_PATH):
             return None
         if not pkt.payload or pkt.payload[0] != self.our_hash or self._handler is None:
             return None
-        result = await self._handler(pkt)
-        if result.authenticated and result.response is not None:
-            return bytes(result.response.write_to())
-        return None
+        if ptype == PAYLOAD_TYPE_PATH:
+            self._learn_path(pkt)
+            return None
+        if ptype == PAYLOAD_TYPE_ANON_REQ:
+            reply = await self._handle_login(pkt)
+        else:
+            result = await self._handler(pkt)
+            ok = result.authenticated and result.response is not None
+            reply = result.response if ok else None
+        if reply is None:
+            return None
+        raw_reply = bytes(reply.write_to())
+        what = "login" if ptype == PAYLOAD_TYPE_ANON_REQ else "telemetry REQ"
+        peer = self._peer or bytes(PUB_KEY_SIZE)
+        inbound = self._route_lines(pkt, peer, inbound=True)
+        outbound = self._route_lines(reply, peer, inbound=False)
+        if reply.get_payload_type() == PAYLOAD_TYPE_PATH:
+            outbound[0] += ", as a PATH return (tells the requester the route to us)"
+        summary = "\n".join(
+            [
+                f"{what} from {self._peer_label(peer)} ({len(raw_reply)}-byte reply)",
+                "  in:  " + inbound[0], *(f"  {line}" for line in inbound[1:]),
+                "  out: " + outbound[0], *(f"  {line}" for line in outbound[1:]),
+            ]
+        )
+        return raw_reply, summary
+
+    async def _handle_login(self, pkt: Packet) -> Packet | None:
+        """Run an ANON_REQ login through openhop_core; return the reply to inject."""
+        sent: list[Packet] = []
+        self._login.set_send_packet_callback(lambda reply, _delay_ms: sent.append(reply))
+        await self._login(pkt)
+        return sent[0] if sent else None
 
     def build_advert(self) -> bytes:
         """Serialize a SENSOR self-advert (testable; no I/O).
@@ -404,7 +626,13 @@ class CompanionRawTransport:
         return bytes([FRAME_INBOUND_PREFIX]) + struct.pack("<H", len(payload)) + payload
 
     async def _command(
-        self, payload: bytes, *, label: str, expected: set[int], timeout: float = 10.0
+        self,
+        payload: bytes,
+        *,
+        label: str,
+        expected: set[int],
+        timeout: float = 10.0,
+        tolerate_late: bool = False,
     ) -> bytes:
         """Send one command frame; return the first response frame whose code is
         in ``expected``.
@@ -414,7 +642,7 @@ class CompanionRawTransport:
         """
         async with self._cmd_lock:
             await self._send(payload)
-            return await self._await_response(label, expected, timeout)
+            return await self._await_response(label, expected, timeout, tolerate_late)
 
     async def _send(self, payload: bytes) -> None:
         """Write one command frame (caller holds ``_cmd_lock``)."""
@@ -423,22 +651,35 @@ class CompanionRawTransport:
         self._writer.write(self._frame(payload))
         await self._writer.drain()
 
-    async def _await_response(self, label: str, expected: set[int], timeout: float) -> bytes:
+    async def _await_response(
+        self, label: str, expected: set[int], timeout: float, tolerate_late: bool = False
+    ) -> bytes:
         """Next response frame whose code is in ``expected`` (caller holds the lock).
 
         Unexpected frames (e.g. a late handshake reply) are skipped, bounded, so a
-        stale frame is never mistaken for this command's result.
+        stale frame is never mistaken for this command's result. With
+        ``tolerate_late`` (injects), a timeout keeps the connection and the
+        command's OK/ERR is skipped when it arrives later.
         """
         unexpected = 0
         while True:
             try:
                 frame = await asyncio.wait_for(self._resp_queue.get(), timeout=timeout)
             except TimeoutError:
+                if tolerate_late and self._late_acks < MAX_LATE_ACKS:
+                    self._late_acks += 1
+                    raise
                 # No request IDs: a late OK would poison the next command. Drop
                 # the connection so _run reconnects with a fresh queue.
                 self._close_writer()
                 raise
             code = frame[0] if frame else -1
+            if self._late_acks and code in (RESP_CODE_OK, RESP_CODE_ERR):
+                # The companion answers in order: this is the overdue reply to an
+                # earlier inject, not to the command being awaited.
+                self._late_acks -= 1
+                logger.debug("late resp 0x%02X to an earlier inject; skipped", code)
+                continue
             if code in expected:
                 logger.debug("cmd %s -> resp 0x%02X", label, code)
                 return frame
@@ -471,6 +712,7 @@ class CompanionRawTransport:
                 if frame[0] == RESP_CODE_END_OF_CONTACTS:
                     return count
                 self._remember(bytes(frame[1 : 1 + PUB_KEY_SIZE]))
+                self._note_name(frame)
                 count += 1
 
     async def _inject_raw(self, raw: bytes) -> bool:
@@ -481,9 +723,25 @@ class CompanionRawTransport:
             return False
         try:
             frame = await self._command(
-                payload, label="send_raw_packet", expected={RESP_CODE_OK, RESP_CODE_ERR}
+                payload,
+                label="send_raw_packet",
+                expected={RESP_CODE_OK, RESP_CODE_ERR},
+                timeout=INJECT_TIMEOUT,
+                tolerate_late=True,
             )
-        except (TimeoutError, ConnectionError, MeshProtocolError) as exc:
+        except TimeoutError:
+            if self._writer is None:
+                logger.warning(
+                    "raw inject failed: %d sends unconfirmed by the companion; reconnecting",
+                    MAX_LATE_ACKS + 1,
+                )
+            else:
+                logger.warning(
+                    "raw inject unconfirmed after %ss (the companion may still send it)",
+                    INJECT_TIMEOUT,
+                )
+            return False
+        except (ConnectionError, MeshProtocolError) as exc:
             logger.warning("raw inject failed: %s", exc)
             return False
         if frame[0] != RESP_CODE_OK:
@@ -529,6 +787,7 @@ class CompanionRawTransport:
         reader, writer = await asyncio.open_connection(self._host, self._port)
         self._writer = writer
         self._resp_queue = asyncio.Queue()
+        self._late_acks = 0
         self._rx_queue = asyncio.Queue(maxsize=RX_QUEUE_MAX)
         self._reader_task = asyncio.create_task(self._reader_loop(reader), name="mesh-reader")
         advert_task: asyncio.Task | None = None
@@ -610,23 +869,36 @@ class CompanionRawTransport:
         while True:
             raw = await self._rx_queue.get()
             try:
-                response = await self._handle_raw(raw)
+                handled = await self._handle_rx(raw)
             except Exception as exc:  # noqa: BLE001 - isolate a bad packet from the worker
                 logger.warning("request handling failed: %s", exc)
                 continue
-            if not response:
+            if not handled:
                 continue
+            response, summary = handled
             if self._response_delay:
                 await asyncio.sleep(self._response_delay)
             if await self._inject_raw(response):
-                logger.info("answered telemetry REQ (%d-byte response)", len(response))
+                logger.info("answered %s", summary)
+            else:
+                logger.warning("could not send the reply to %s", summary)
 
     async def _advert_loop(self) -> None:
+        loop = asyncio.get_running_loop()
         while not self._stop.is_set():
+            wait = self._next_advert_at - loop.time()
+            if wait > 0:
+                # Not due yet (e.g. after a reconnect): the schedule survives the
+                # connection, so a flapping link does not advertise every time.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=wait)
+                continue
+            sent = False
             try:
-                if await self._inject_raw(self.build_advert()):
+                sent = await self._inject_raw(self.build_advert())
+                if sent:
                     logger.info("sent SENSOR advert %r", self._node_name)
             except Exception as exc:  # noqa: BLE001 - advert build/inject best-effort
                 logger.warning("advert injection failed: %s", exc)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self._advert_interval)
+            delay = self._advert_interval if sent else min(self._advert_interval, ADVERT_RETRY_SECONDS)
+            self._next_advert_at = loop.time() + delay
