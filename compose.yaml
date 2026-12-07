@@ -11,7 +11,3 @@ services:
     # user: "1000:1000"
     volumes:
       - ./mount/config:/config
-    environment:
-      # Optional: keep the Home Assistant token out of config.yaml by setting it
-      # in the shell or in a .env file next to this compose.yaml.
-      - HOME_ASSISTANT_TOKEN
